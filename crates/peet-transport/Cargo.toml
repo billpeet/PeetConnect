@@ -8,16 +8,31 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+peet-broker-api.workspace = true
 peet-proto.workspace = true
 
 bytes.workspace = true
+dirs.workspace = true
+# UPnP for the iroh endpoint's port; hyper is already in the tree.
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+iroh.workspace = true
+# Only to build iroh DNS errors for our resolver (iroh already depends on it).
+n0-error = "1"
 quinn.workspace = true
 rcgen.workspace = true
+# The broker directory client. iroh already links reqwest and webpki-roots (for its relay
+# connection); these name the same versions.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+webpki-roots = "1"
+# Certificate parsing only, to read the peer's device key. Same version rustls uses.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

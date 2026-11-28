@@ -13,6 +13,13 @@
 //! users = ["alice@example.com"]
 //! tags = ["tag:admin"]
 //! nodes = ["laptop"]
+//! devices = ["b44866f9..."]  # device keys (`peet id`), on any path
+//!
+//! [broker]           # also take connections off the tailnet
+//! url = "https://broker.example.net"  # directory and relay; leave out for direct only
+//! token = "pbt_..."  # enrolment token, needed until the broker knows this host
+//! port = 7736
+//! upnp = true        # map the port on the router
 //!
 //! [video]
 //! fps = 60
@@ -42,6 +49,9 @@ pub struct FileConfig {
     pub pin: Option<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub allow: AllowConfig,
+    /// Present (even empty) to listen on the iroh endpoint as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<BrokerConfig>,
     #[serde(skip_serializing_if = "is_default")]
     pub video: VideoConfig,
     #[serde(skip_serializing_if = "is_default")]
@@ -70,6 +80,31 @@ pub struct AllowConfig {
     /// Accept connections from this machine (loopback). For development only.
     #[serde(skip_serializing_if = "is_default")]
     pub local: bool,
+    /// Device keys (64 hex digits, as `peet id` prints them), admitted whichever path they
+    /// arrive by. The only way in over the broker until pairing lands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
+}
+
+/// The iroh endpoint for connections off the tailnet, and the broker it registers with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrokerConfig {
+    /// The broker's URL: its directory (`/v1`) and its relay. Without it only direct
+    /// connections work, and the host has no ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Enrolment token from the broker's operator. Needed for the first registration; a host
+    /// the broker already knows re-registers without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// UDP port for the iroh endpoint. Default 7736.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Map the port on the router with UPnP, so viewers behind other NATs can connect
+    /// directly. Default true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upnp: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -124,7 +159,14 @@ impl FileConfig {
                 nodes: cli.allow_node.clone(),
                 any_tailnet: cli.allow_any_tailnet,
                 local: cli.allow_local,
+                devices: cli.allow_device.clone(),
             },
+            broker: cli.broker_flags().then(|| BrokerConfig {
+                url: cli.broker_url.clone(),
+                token: cli.broker_token.clone(),
+                port: cli.broker_port,
+                upnp: None,
+            }),
             video: VideoConfig {
                 fps: cli.fps,
                 max_bitrate_kbps: cli.bitrate_kbps,
@@ -155,7 +197,14 @@ const TEMPLATE_HEADER: &str = "\
 # users = [\"alice@example.com\"]
 # tags = [\"tag:admin\"]
 # nodes = [\"laptop\"]
+# devices = [\"b44866f9...\"] # device keys, as `peet id` prints them
 # any_tailnet = false
+#
+# [broker]                # also take connections off the tailnet, through a broker
+# url = \"https://broker.example.net\"
+# token = \"pbt_...\"       # enrolment token from the broker's operator
+# port = 7736             # UDP
+# upnp = true             # map the port on the router
 #
 # [video]
 # fps = 60
@@ -223,10 +272,24 @@ pub struct HostConfig {
     pub follow_desktop: bool,
     /// The service installs downloaded updates by itself.
     pub auto_update: bool,
+    /// `[allow] devices`, parsed.
+    pub allow_devices: Vec<peet_transport::PublicKey>,
+    /// Listen on the iroh endpoint too.
+    pub broker: Option<BrokerSettings>,
+}
+
+/// `[broker]`, resolved.
+#[derive(Debug, Clone)]
+pub struct BrokerSettings {
+    /// The broker URL as written, for the directory client. Its relay is in `endpoint`.
+    pub url: Option<String>,
+    pub token: Option<String>,
+    pub endpoint: peet_transport::BrokerOptions,
+    pub upnp: bool,
 }
 
 impl HostConfig {
-    pub fn resolve(file: FileConfig, cli: &crate::Cli) -> Self {
+    pub fn resolve(file: FileConfig, cli: &crate::Cli) -> Result<Self> {
         let bind_ip = cli
             .bind
             .or(file.bind)
@@ -238,7 +301,41 @@ impl HostConfig {
         allow.nodes.extend(cli.allow_node.iter().cloned());
         allow.any_tailnet |= cli.allow_any_tailnet;
         allow.local |= cli.allow_local;
-        Self {
+        allow.devices.extend(cli.allow_device.iter().cloned());
+        let allow_devices = allow
+            .devices
+            .iter()
+            .map(|k| {
+                k.parse::<peet_transport::PublicKey>()
+                    .map_err(|e| anyhow::anyhow!("[allow] devices: {k:?} is not a device key: {e}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut broker = file.broker;
+        if cli.broker_flags() {
+            let b = broker.get_or_insert_with(BrokerConfig::default);
+            b.url = cli.broker_url.clone().or(b.url.take());
+            b.token = cli.broker_token.clone().or(b.token.take());
+            b.port = cli.broker_port.or(b.port);
+        }
+        let broker = broker
+            .map(|b| -> Result<_> {
+                let url = b.url.filter(|u| !u.trim().is_empty());
+                Ok(BrokerSettings {
+                    endpoint: peet_transport::BrokerOptions {
+                        relay: url
+                            .as_ref()
+                            .map(|u| u.parse().with_context(|| format!("[broker] url {u:?}")))
+                            .transpose()?,
+                        port: b.port.unwrap_or(peet_transport::broker::DEFAULT_PORT),
+                        relay_only: false,
+                    },
+                    url,
+                    token: b.token.filter(|t| !t.trim().is_empty()),
+                    upnp: b.upnp.unwrap_or(true),
+                })
+            })
+            .transpose()?;
+        Ok(Self {
             bind: SocketAddr::new(bind_ip, port),
             name: cli
                 .name
@@ -263,13 +360,20 @@ impl HostConfig {
             window_crop: file.video.window_capture.as_deref() == Some("crop"),
             follow_desktop: cli.session_worker,
             auto_update: file.update.automatic.unwrap_or(true),
-        }
+            allow_devices,
+            broker,
+        })
     }
 
     /// True when at least one rule can admit somebody.
     pub fn admits_anyone(&self) -> bool {
         let a = &self.allow;
-        a.any_tailnet || a.local || !a.users.is_empty() || !a.tags.is_empty() || !a.nodes.is_empty()
+        a.any_tailnet
+            || a.local
+            || !a.users.is_empty()
+            || !a.tags.is_empty()
+            || !a.nodes.is_empty()
+            || !self.allow_devices.is_empty()
     }
 }
 
@@ -312,6 +416,33 @@ mod tests {
             toml::from_str::<FileConfig>(&FileConfig::default().to_file_text().unwrap()).unwrap(),
             FileConfig::default()
         );
+    }
+
+    #[test]
+    fn broker_table_and_devices() {
+        let text = r#"
+            [allow]
+            devices = ["b44866f9e59ff21c6544ec10499325e6a368f2e87bb74d4ae3d273ce12197875"]
+            [broker]
+        "#;
+        let config: FileConfig = toml::from_str(text).unwrap();
+        assert_eq!(config.broker, Some(BrokerConfig::default()));
+        assert_eq!(config.allow.devices.len(), 1);
+        let full: FileConfig = toml::from_str(
+            r#"
+            [broker]
+            url = "https://broker.example.net"
+            token = "pbt_00"
+            port = 7800
+            upnp = false
+        "#,
+        )
+        .unwrap();
+        let b = full.broker.unwrap();
+        assert_eq!(b.token.as_deref(), Some("pbt_00"));
+        assert_eq!((b.port, b.upnp), (Some(7800), Some(false)));
+        let no_broker: FileConfig = toml::from_str("port = 1").unwrap();
+        assert_eq!(no_broker.broker, None);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use peet_proto::{
@@ -17,10 +17,14 @@ use peet_proto::{
     SessionId, SourceId, StreamKind, VideoFrame, WindowChange, WindowId, WindowInfo, DEFAULT_PORT,
     PROTOCOL_VERSION,
 };
-use peet_transport::{quinn, FramedRecv, FramedSend, TransportError};
+use peet_transport::{
+    BrokerEndpoint, BrokerOptions, Closed, Connection, EndpointGuard, FramedRecv, FramedSend, Path,
+    TransportError,
+};
 use tokio::sync::{mpsc, oneshot};
 
 pub use peet_proto as proto;
+pub use peet_transport::{identity, DeviceKey, Path as ConnectionPath, PublicKey, RelayUrl};
 
 /// How often the client pings the host to measure round-trip time.
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -46,6 +50,12 @@ pub struct ConnectOptions {
     /// Codecs in order of preference.
     pub codecs: Vec<Codec>,
     pub features: Vec<Feature>,
+    /// The device key to present. `None` uses this user's client key ([`client_key`]).
+    pub key: Option<Arc<DeviceKey>>,
+    /// The relay for [`Target::Device`]. Without one, a device target needs addresses.
+    pub relay: Option<RelayUrl>,
+    /// Send everything through the relay, never directly. For testing.
+    pub relay_only: bool,
 }
 
 impl Default for ConnectOptions {
@@ -55,8 +65,48 @@ impl Default for ConnectOptions {
             pin: None,
             codecs: vec![Codec::H264],
             features: vec![Feature::Screenshot, Feature::Clipboard],
+            key: None,
+            relay: None,
+            relay_only: false,
         }
     }
+}
+
+/// This user's client key, shared by the viewer, the CLI and the MCP server: loaded from
+/// [`peet_transport::identity::client_key_path`], or created there on first use. Loaded once
+/// per process. If the file cannot be read or written, the process gets a temporary key and a
+/// warning: connecting still works, but the device has no lasting identity.
+pub fn client_key() -> Arc<DeviceKey> {
+    static KEY: OnceLock<Arc<DeviceKey>> = OnceLock::new();
+    KEY.get_or_init(|| match load_client_key() {
+        Ok((key, path, created)) => {
+            if created {
+                tracing::info!(path = %path.display(), key = %key.public(), "created this device's client key");
+            }
+            key
+        }
+        Err(err) => {
+            tracing::warn!(%err, "no client key; using a temporary one for this run");
+            Arc::new(DeviceKey::generate().expect("system random source"))
+        }
+    })
+    .clone()
+}
+
+/// Loads or creates the client key file. Returns the key, its path and whether it was just
+/// created.
+pub fn load_client_key() -> Result<(Arc<DeviceKey>, std::path::PathBuf, bool), ClientKeyError> {
+    let path = peet_transport::identity::client_key_path().ok_or(ClientKeyError::NoFolder)?;
+    let (key, created) = DeviceKey::load_or_create(&path)?;
+    Ok((Arc::new(key), path, created))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientKeyError {
+    #[error("no local application data folder")]
+    NoFolder,
+    #[error(transparent)]
+    Identity(#[from] peet_transport::identity::IdentityError),
 }
 
 /// What the host told us at handshake time.
@@ -67,7 +117,11 @@ pub struct SessionInfo {
     pub codec: Codec,
     pub capabilities: Capabilities,
     pub monitors: Vec<MonitorInfo>,
-    pub remote: SocketAddr,
+    /// How the connection reached the host at handshake time. An iroh connection can move from
+    /// the relay to a direct path later; [`SessionGuard::path`] has the current one.
+    pub path: Path,
+    /// The host's device key, from its certificate. `None` for a host built before device keys.
+    pub host_key: Option<PublicKey>,
 }
 
 /// Something the host pushed to us.
@@ -96,9 +150,66 @@ pub enum Event {
     EndedByHost(String),
 }
 
+/// Where to connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A host on the tailnet (or loopback), over plain QUIC.
+    Tailnet(SocketAddr),
+    /// A host's device key, over iroh: directly at `addrs` and through the relay in
+    /// [`ConnectOptions::relay`].
+    Device {
+        key: PublicKey,
+        addrs: Vec<SocketAddr>,
+    },
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tailnet(addr) => write!(f, "{addr}"),
+            Self::Device { key, addrs } => {
+                write!(f, "device {}", key.fingerprint())?;
+                for (i, addr) in addrs.iter().enumerate() {
+                    write!(f, "{}{addr}", if i == 0 { " at " } else { ", " })?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Parses what a user typed into a [`Target`].
+///
+/// - A device key (64 hex digits, as `peet id` prints it), optionally followed by `@` and
+///   comma-separated addresses to try directly: `KEY`, `KEY@192.168.1.5`,
+///   `KEY@192.168.1.5:7736,10.0.0.2`. Addresses default to port 7736.
+/// - Anything else is a tailnet host: `host`, `host:port`, `ip`, or `[v6]:port`, defaulting
+///   the port to [`DEFAULT_PORT`]. MagicDNS names resolve through the system resolver.
+pub async fn resolve(target: &str) -> Result<Target, ConnectError> {
+    let target = target.trim();
+    let (head, addrs) = target.split_once('@').unwrap_or((target, ""));
+    if let Ok(key) = head.parse::<PublicKey>() {
+        let addrs = addrs
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                a.parse::<SocketAddr>()
+                    .or_else(|_| {
+                        a.parse::<IpAddr>()
+                            .map(|ip| SocketAddr::new(ip, peet_transport::broker::DEFAULT_PORT))
+                    })
+                    .map_err(|_| ConnectError::Resolve(a.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Target::Device { key, addrs });
+    }
+    resolve_tailnet(target).await.map(Target::Tailnet)
+}
+
 /// Resolves `host`, `host:port`, `ip`, or `[v6]:port` to a socket address, defaulting the
 /// port to [`DEFAULT_PORT`]. MagicDNS names resolve through the system resolver.
-pub async fn resolve(target: &str) -> Result<SocketAddr, ConnectError> {
+async fn resolve_tailnet(target: &str) -> Result<SocketAddr, ConnectError> {
     if let Ok(addr) = target.parse::<SocketAddr>() {
         return Ok(addr);
     }
@@ -128,9 +239,31 @@ pub async fn resolve(target: &str) -> Result<SocketAddr, ConnectError> {
         .ok_or_else(|| ConnectError::Resolve(target.to_string()))
 }
 
+/// Waits briefly for the endpoints of dropped sessions to close cleanly. A short-lived process
+/// (the CLI) calls this before it exits; a long-running one does not need to.
+pub async fn finish_closing() {
+    // iroh documents up to 3 s; with a relay attached it takes about 1 s.
+    peet_transport::broker::finish_closing(Duration::from_secs(3)).await;
+}
+
 /// Connects and completes the handshake.
-pub async fn connect(addr: SocketAddr, opts: ConnectOptions) -> Result<Session, ConnectError> {
-    let (endpoint, connection) = peet_transport::connect(addr).await?;
+pub async fn connect(target: &Target, opts: ConnectOptions) -> Result<Session, ConnectError> {
+    let key = opts.key.clone().unwrap_or_else(client_key);
+    let (endpoint, connection) = match target {
+        Target::Tailnet(addr) => peet_transport::connect(*addr, &key).await?,
+        Target::Device { key: host, addrs } => {
+            let broker = BrokerOptions {
+                relay: opts.relay.clone(),
+                port: 0,
+                relay_only: opts.relay_only,
+            };
+            let endpoint = BrokerEndpoint::bind(&key, &broker, false).await?;
+            let addrs = if opts.relay_only { &[][..] } else { &addrs[..] };
+            let connection = endpoint.connect(*host, addrs).await?;
+            (endpoint.into_guard(), connection)
+        }
+    };
+    let host_key = connection.peer_key();
     let (mut send, mut recv) = peet_transport::open_bi(&connection, StreamKind::Control).await?;
     send.send(&ClientHello {
         protocol_version: PROTOCOL_VERSION,
@@ -159,11 +292,16 @@ pub async fn connect(addr: SocketAddr, opts: ConnectOptions) -> Result<Session, 
             codec,
             capabilities,
             monitors,
-            remote: addr,
+            path: connection.path(),
+            host_key,
         },
         ServerHello::Rejected { reason } => return Err(ConnectError::Rejected(reason)),
     };
-    tracing::info!(host = %info.host_name, %addr, ?info.codec, monitors = info.monitors.len(), "connected");
+    tracing::info!(
+        host = %info.host_name, %target, path = %info.path, ?info.codec, monitors = info.monitors.len(),
+        host_key = %info.host_key.map_or_else(|| "none".to_string(), |k| k.fingerprint()),
+        "connected"
+    );
     Ok(Session::start(endpoint, connection, send, recv, info))
 }
 
@@ -173,14 +311,14 @@ pub struct Session {
     info: SessionInfo,
     control: Control,
     events: mpsc::Receiver<Event>,
-    connection: quinn::Connection,
-    endpoint: quinn::Endpoint,
+    connection: Connection,
+    endpoint: EndpointGuard,
 }
 
 impl Session {
     fn start(
-        endpoint: quinn::Endpoint,
-        connection: quinn::Connection,
+        endpoint: EndpointGuard,
+        connection: Connection,
         send: FramedSend,
         recv: FramedRecv,
         info: SessionInfo,
@@ -243,32 +381,38 @@ impl Session {
     }
 
     pub fn close(&self, reason: &str) {
-        self.connection.close(0u32.into(), reason.as_bytes());
+        self.connection.close(0, reason.as_bytes());
+    }
+
+    /// The path packets take to the host right now.
+    pub fn path(&self) -> Path {
+        self.connection.path()
     }
 }
 
 /// Keeps the connection alive; closes it on drop.
 #[derive(Debug)]
 pub struct SessionGuard {
-    connection: quinn::Connection,
+    connection: Connection,
     /// Kept alive so the UDP socket stays open for the connection.
     #[allow(dead_code)]
-    endpoint: quinn::Endpoint,
+    endpoint: EndpointGuard,
 }
 
 impl SessionGuard {
     pub fn close(&self, reason: &str) {
-        self.connection.close(0u32.into(), reason.as_bytes());
+        self.connection.close(0, reason.as_bytes());
     }
 
-    pub fn stats(&self) -> quinn::ConnectionStats {
-        self.connection.stats()
+    /// The path packets take to the host right now.
+    pub fn path(&self) -> Path {
+        self.connection.path()
     }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.connection.close(0u32.into(), b"viewer closed");
+        self.connection.close(0, b"viewer closed");
     }
 }
 
@@ -473,7 +617,7 @@ async fn control_reader(
     mut recv: FramedRecv,
     shared: Arc<Shared>,
     events: mpsc::Sender<Event>,
-    connection: quinn::Connection,
+    connection: Connection,
 ) {
     let reason = loop {
         match recv.recv::<ControlMessage>().await {
@@ -587,23 +731,17 @@ async fn control_reader(
     let _ = events.send(Event::Closed(reason)).await;
 }
 
-fn describe_close(connection: &quinn::Connection, err: &TransportError) -> String {
+fn describe_close(connection: &Connection, err: &TransportError) -> String {
     match connection.close_reason() {
-        Some(quinn::ConnectionError::ApplicationClosed(close)) => {
-            let text = String::from_utf8_lossy(&close.reason);
-            if text.is_empty() {
-                "host closed the connection".to_string()
-            } else {
-                text.into_owned()
-            }
-        }
-        Some(quinn::ConnectionError::TimedOut) => "connection timed out".to_string(),
+        Some(Closed::ByPeer(reason)) if reason.is_empty() => "host closed the connection".into(),
+        Some(Closed::ByPeer(reason)) => reason,
+        Some(Closed::TimedOut) => "connection timed out".to_string(),
         Some(other) => other.to_string(),
         None => err.to_string(),
     }
 }
 
-async fn pinger(control: Control, shared: Arc<Shared>, connection: quinn::Connection) {
+async fn pinger(control: Control, shared: Arc<Shared>, connection: Connection) {
     let mut interval = tokio::time::interval(PING_INTERVAL);
     let mut nonce: u64 = 0;
     loop {
@@ -623,7 +761,7 @@ async fn pinger(control: Control, shared: Arc<Shared>, connection: quinn::Connec
     }
 }
 
-async fn uni_acceptor(connection: quinn::Connection, events: mpsc::Sender<Event>) {
+async fn uni_acceptor(connection: Connection, events: mpsc::Sender<Event>) {
     loop {
         match peet_transport::accept_uni(&connection).await {
             Ok((StreamKind::Video, recv)) => {
@@ -664,7 +802,7 @@ enum InputCmd {
     Flush(oneshot::Sender<()>),
 }
 
-async fn input_writer(connection: quinn::Connection, mut rx: mpsc::Receiver<InputCmd>) {
+async fn input_writer(connection: Connection, mut rx: mpsc::Receiver<InputCmd>) {
     let mut stream: Option<FramedSend> = None;
     while let Some(cmd) = rx.recv().await {
         match cmd {
@@ -687,7 +825,7 @@ async fn input_writer(connection: quinn::Connection, mut rx: mpsc::Receiver<Inpu
             }
             InputCmd::Flush(done) => {
                 // The channel is processed in order, so reaching this barrier means every event
-                // queued earlier is already written into quinn's send buffer. quinn transmits it
+                // queued earlier is already written into the QUIC send buffer, which transmits it
                 // on its own; the caller adds a short grace period before closing.
                 let _ = done.send(());
             }
@@ -699,20 +837,47 @@ async fn input_writer(connection: quinn::Connection, mut rx: mpsc::Receiver<Inpu
 mod tests {
     use super::*;
 
+    fn tailnet(s: &str) -> Target {
+        Target::Tailnet(s.parse().unwrap())
+    }
+
     #[tokio::test]
     async fn resolve_forms() {
         assert_eq!(
             resolve("100.64.0.1").await.unwrap(),
-            "100.64.0.1:7735".parse().unwrap()
+            tailnet("100.64.0.1:7735")
         );
         assert_eq!(
             resolve("100.64.0.1:9000").await.unwrap(),
-            "100.64.0.1:9000".parse().unwrap()
+            tailnet("100.64.0.1:9000")
+        );
+        assert_eq!(resolve("[::1]:9000").await.unwrap(), tailnet("[::1]:9000"));
+        let Target::Tailnet(local) = resolve("localhost:7735").await.unwrap() else {
+            panic!("localhost is a tailnet-style target");
+        };
+        assert_eq!(local.port(), 7735);
+    }
+
+    #[tokio::test]
+    async fn resolve_device_keys() {
+        let hex = "b44866f9e59ff21c6544ec10499325e6a368f2e87bb74d4ae3d273ce12197875";
+        let key: PublicKey = hex.parse().unwrap();
+        assert_eq!(
+            resolve(hex).await.unwrap(),
+            Target::Device { key, addrs: vec![] }
         );
         assert_eq!(
-            resolve("[::1]:9000").await.unwrap(),
-            "[::1]:9000".parse().unwrap()
+            resolve(&format!("{hex}@192.168.1.5,10.0.0.2:9000"))
+                .await
+                .unwrap(),
+            Target::Device {
+                key,
+                addrs: vec![
+                    "192.168.1.5:7736".parse().unwrap(),
+                    "10.0.0.2:9000".parse().unwrap()
+                ],
+            }
         );
-        assert_eq!(resolve("localhost:7735").await.unwrap().port(), 7735);
+        assert!(resolve(&format!("{hex}@nonsense")).await.is_err());
     }
 }

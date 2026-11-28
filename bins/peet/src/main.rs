@@ -6,6 +6,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -24,6 +25,15 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Relay for hosts given by device key (`KEY` or `KEY@ip[:port]`). Testing aid until the
+    /// broker lands.
+    #[arg(long, global = true)]
+    relay: Option<peet_core::RelayUrl>,
+
+    /// For hosts given by device key: send everything through the relay, never directly.
+    #[arg(long, global = true, requires = "relay")]
+    relay_only: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -38,6 +48,14 @@ enum Command {
     },
     /// Show this device's Tailscale identity.
     Whoami,
+    /// Show PeetConnect device keys: this user's client key and the key of any host on this
+    /// machine, or, given a host, the key that host presents.
+    Id {
+        /// Host name, MagicDNS name or IP, with optional :port.
+        host: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+    },
     /// Resolve a tailnet address to its node and user.
     Whois {
         /// Tailscale IP of the peer, e.g. 100.101.102.103.
@@ -215,6 +233,14 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let _ = RELAY.set((cli.relay.clone(), cli.relay_only));
+    let result = run(cli).await;
+    // Let sessions dropped on the way out close their endpoints cleanly.
+    peet_core::finish_closing().await;
+    result
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let api = LocalApi::new();
 
     match cli.command {
@@ -594,6 +620,81 @@ async fn main() -> Result<()> {
             let json = cli.json;
             tokio::task::spawn_blocking(move || update::run(check, json)).await??;
         }
+        Command::Id {
+            host: Some(host),
+            pin,
+        } => {
+            let session = open_session(&host, pin).await?;
+            let info = session.info().clone();
+            session.close("done");
+            let key = info.host_key;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "host": info.host_name,
+                    "key": key.map(|k| k.to_string()),
+                    "fingerprint": key.map(|k| k.fingerprint()),
+                    "path": info.path.to_string(),
+                }))?;
+            } else {
+                match key {
+                    Some(k) => println!(
+                        "{}  {k}  ({})  via {}",
+                        info.host_name,
+                        k.fingerprint(),
+                        info.path
+                    ),
+                    None => println!(
+                        "{} presents no device key (built before 0.5)",
+                        info.host_name
+                    ),
+                }
+            }
+        }
+        Command::Id { host: None, .. } => {
+            let (client, client_path, created) = peet_core::load_client_key()?;
+            let hosts: Vec<(&str, std::path::PathBuf, peet_core::PublicKey)> = [
+                ("service", peet_core::identity::host_key_path(true)),
+                ("console", peet_core::identity::host_key_path(false)),
+            ]
+            .into_iter()
+            .filter_map(|(mode, path)| {
+                let public = peet_core::identity::public_path(&path?);
+                let key = peet_core::identity::read_public(&public).ok()?;
+                Some((mode, public, key))
+            })
+            .collect();
+            let client = client.public();
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "client": {
+                        "key": client.to_string(),
+                        "fingerprint": client.fingerprint(),
+                        "path": client_path,
+                        "created": created,
+                    },
+                    "hosts": hosts.iter().map(|(mode, path, key)| serde_json::json!({
+                        "mode": mode,
+                        "key": key.to_string(),
+                        "fingerprint": key.fingerprint(),
+                        "path": path,
+                    })).collect::<Vec<_>>(),
+                }))?;
+            } else {
+                println!("client key   {client}  ({})", client.fingerprint());
+                println!(
+                    "             {}{}",
+                    client_path.display(),
+                    if created { "  (just created)" } else { "" }
+                );
+                for (mode, path, key) in &hosts {
+                    println!("host key     {key}  ({})", key.fingerprint());
+                    println!("             {} ({mode} host)", path.display());
+                }
+                if hosts.is_empty() {
+                    println!("host key     none: no host has run on this machine yet");
+                }
+            }
+        }
         Command::Version => {
             if cli.json {
                 print_json(&serde_json::json!({
@@ -646,19 +747,31 @@ pub(crate) fn virtual_point(
     Ok((target.bounds.x + x, target.bounds.y + y))
 }
 
+/// `--relay` and `--relay-only`, for every connection this process makes.
+static RELAY: OnceLock<(Option<peet_core::RelayUrl>, bool)> = OnceLock::new();
+
+/// Applies `--relay` and `--relay-only` to connection options.
+pub(crate) fn with_relay(mut opts: ConnectOptions) -> ConnectOptions {
+    if let Some((relay, relay_only)) = RELAY.get() {
+        opts.relay.clone_from(relay);
+        opts.relay_only = *relay_only;
+    }
+    opts
+}
+
 async fn open_session(host: &str, pin: Option<String>) -> Result<Session> {
-    let addr = peet_core::resolve(host).await?;
-    let opts = ConnectOptions {
+    let target = peet_core::resolve(host).await?;
+    let opts = with_relay(ConnectOptions {
         client_name: format!(
             "peet CLI on {}",
             gethostname::gethostname().to_string_lossy()
         ),
         pin,
         ..ConnectOptions::default()
-    };
-    peet_core::connect(addr, opts)
+    });
+    peet_core::connect(&target, opts)
         .await
-        .with_context(|| format!("connecting to {host} ({addr})"))
+        .with_context(|| format!("connecting to {host} ({target})"))
 }
 
 pub(crate) async fn fetch_status(api: &LocalApi) -> Result<Status> {

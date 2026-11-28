@@ -31,7 +31,7 @@ use peet_proto::{
     frame, Codec, ControlMessage, CursorUpdate, Rect, SourceId, StreamKind, VideoFrame,
     WindowChange, WindowId,
 };
-use peet_transport::quinn;
+use peet_transport::Connection;
 use tokio::sync::mpsc;
 
 /// Frames waiting for the network before the encoder starts skipping captures.
@@ -91,7 +91,7 @@ impl std::fmt::Debug for VideoStream {
 
 impl VideoStream {
     pub fn start(
-        connection: quinn::Connection,
+        connection: Connection,
         source: Source,
         params: StreamParams,
         control: mpsc::Sender<ControlMessage>,
@@ -153,7 +153,7 @@ impl Drop for VideoStream {
 
 /// Drains encoded frames into one unidirectional QUIC stream.
 async fn sender(
-    connection: quinn::Connection,
+    connection: Connection,
     mut frames: mpsc::Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
 ) {

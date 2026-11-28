@@ -606,16 +606,16 @@ struct HostSlot {
 
 impl HostSlot {
     async fn connect(&self) -> Result<Live, peet_core::ConnectError> {
-        let addr = peet_core::resolve(&self.host).await?;
-        let opts = peet_core::ConnectOptions {
+        let target = peet_core::resolve(&self.host).await?;
+        let opts = crate::with_relay(peet_core::ConnectOptions {
             client_name: format!(
                 "peet MCP on {}",
                 gethostname::gethostname().to_string_lossy()
             ),
             pin: self.pin.clone(),
             ..peet_core::ConnectOptions::default()
-        };
-        let session = peet_core::connect(addr, opts).await?;
+        });
+        let session = peet_core::connect(&target, opts).await?;
         let (info, control, mut events, guard) = session.split();
         let alive = Arc::new(AtomicBool::new(true));
         let flag = alive.clone();

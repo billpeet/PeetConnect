@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use peet_update::{Installation, Scope, Silence, Status, Verified, VERSION};
 
-const FIRST_CHECK: Duration = Duration::from_secs(2 * 60);
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const FIRST_CHECK: Duration = Duration::from_mins(2);
+const CHECK_INTERVAL: Duration = Duration::from_hours(6);
 const CHECK_JITTER_SECS: u64 = 60 * 60;
-const IDLE_POLL: Duration = Duration::from_secs(10 * 60);
+const IDLE_POLL: Duration = Duration::from_mins(10);
 /// How long trays get to quit (they reread the state file every 20 s) before the installer
 /// closes whatever is left.
 const TRAY_GRACE: Duration = Duration::from_secs(30);

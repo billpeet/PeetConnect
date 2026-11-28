@@ -74,7 +74,9 @@ cargo run --release -p peet-host -- --allow-user you@example.com
 
 Authorisation is the tailnet identity reported by tailscaled's `whois` for the connecting
 address, matched against `--allow-user`, `--allow-tag`, `--allow-node` or `--allow-any-tailnet`
-(plus an optional `--pin`). Non-tailnet addresses are rejected before the handshake. A config
+(plus an optional `--pin`). `--allow-device <key>` admits one device by the key `peet id`
+prints, which every viewer proves in the TLS handshake. Anything else from a non-tailnet address
+is rejected. A config
 file (`%APPDATA%\PeetConnect\host.toml`, see `bins/peet-host/src/config.rs`) holds the same
 settings. Allow `peet-host.exe` through Windows Firewall when prompted.
 

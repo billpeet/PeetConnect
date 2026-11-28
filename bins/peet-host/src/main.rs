@@ -48,6 +48,20 @@ pub struct Cli {
     /// Allow loopback connections from this machine (development only).
     #[arg(long)]
     allow_local: bool,
+    /// Allow a device by its key (64 hex digits, from `peet id`), over any path. Repeatable.
+    #[arg(long = "allow-device")]
+    allow_device: Vec<String>,
+    /// Also take connections off the tailnet, through this broker: the host registers in
+    /// its directory, gets an ID, and uses its relay.
+    #[arg(long)]
+    broker_url: Option<String>,
+    /// Enrolment token for the broker's first registration of this host.
+    #[arg(long)]
+    broker_token: Option<String>,
+    /// UDP port for connections off the tailnet (default 7736). Turns that listener on, for
+    /// direct connections only unless a broker URL is set too.
+    #[arg(long)]
+    broker_port: Option<u16>,
     /// Capture rate cap.
     #[arg(long)]
     fps: Option<u32>,
@@ -75,6 +89,13 @@ pub struct Cli {
     session_worker: bool,
 }
 
+impl Cli {
+    /// Any `--broker-*` flag given.
+    fn broker_flags(&self) -> bool {
+        self.broker_url.is_some() || self.broker_token.is_some() || self.broker_port.is_some()
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // The service and its worker have no console: they log to %ProgramData%\PeetConnect\logs.
@@ -84,7 +105,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(path) = &path {
         tracing::info!(path = %path.display(), "loaded configuration");
     }
-    let config = config::HostConfig::resolve(file, &cli);
+    let config = config::HostConfig::resolve(file, &cli)?;
     let config_path = path.or_else(|| config::default_path(machine));
     #[cfg(windows)]
     {
@@ -97,7 +118,7 @@ fn main() -> anyhow::Result<()> {
         if cli.service {
             return service::run_service(config.auto_update);
         }
-        host::run(config, config_path)
+        host::run(config, config_path, machine)
     }
     #[cfg(not(windows))]
     {
@@ -150,6 +171,8 @@ fn init_logging(cli: &Cli) {
 #[cfg(windows)]
 mod auth;
 #[cfg(windows)]
+mod broker;
+#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod control;
@@ -179,19 +202,22 @@ mod host {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use anyhow::{Context, Result};
     use peet_tailscale::LocalApi;
+    use peet_transport::{BrokerEndpoint, Connection, DeviceKey};
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
 
     use crate::auth::Authoriser;
-    use crate::config::HostConfig;
+    use crate::broker;
+    use crate::config::{BrokerSettings, HostConfig};
     use crate::control::ControlHub;
     use crate::session::{self, HostState};
 
-    pub fn run(config: HostConfig, config_path: Option<PathBuf>) -> Result<()> {
+    pub fn run(config: HostConfig, config_path: Option<PathBuf>, machine: bool) -> Result<()> {
         // Monitor bounds must be physical pixels, not scaled by our own DPI virtualisation.
         // SAFETY: plain Win32 call with a constant argument.
         let _ =
@@ -199,10 +225,44 @@ mod host {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(serve(config, config_path))
+        let key = load_host_key(machine);
+        runtime.block_on(serve(config, config_path, key))
     }
 
-    async fn serve(config: HostConfig, config_path: Option<PathBuf>) -> Result<()> {
+    /// Loads the host's device key, creating it on first start. The service's key is locked
+    /// to SYSTEM and Administrators, and its public half is written beside it for users to
+    /// read (`peet id`). If the key cannot be loaded the host still runs, with a temporary key
+    /// and an error in the log: being reachable matters more than a stable identity.
+    fn load_host_key(machine: bool) -> DeviceKey {
+        let loaded = (|| -> Result<DeviceKey> {
+            let path = peet_transport::identity::host_key_path(machine)
+                .context("no folder for the host key")?;
+            let (key, created) = DeviceKey::load_or_create(&path)?;
+            if machine {
+                crate::machine::secure_config(&path)?;
+            }
+            let public = peet_transport::identity::public_path(&path);
+            if peet_transport::identity::read_public(&public).ok() != Some(key.public()) {
+                peet_transport::identity::write_public(&public, key.public())?;
+            }
+            if created {
+                tracing::info!(path = %path.display(), "created the host key");
+            }
+            Ok(key)
+        })();
+        match loaded {
+            Ok(key) => {
+                tracing::info!(key = %key.public(), "host key");
+                key
+            }
+            Err(err) => {
+                tracing::error!(err = %format!("{err:#}"), "no host key; using a temporary one, so viewers will see a new identity");
+                DeviceKey::generate().expect("system random source")
+            }
+        }
+    }
+
+    async fn serve(config: HostConfig, config_path: Option<PathBuf>, key: DeviceKey) -> Result<()> {
         if !config.admits_anyone() {
             tracing::warn!(
                 "no allow rules configured: every connection will be rejected. \
@@ -225,7 +285,7 @@ mod host {
             }
         }
 
-        let endpoint = peet_transport::server_endpoint(config.bind)
+        let endpoint = peet_transport::server_endpoint(config.bind, &key)
             .with_context(|| format!("listening on {}", config.bind))?;
         tracing::info!(
             addr = %endpoint.local_addr()?, name = %config.name, fps = config.fps,
@@ -233,14 +293,26 @@ mod host {
             pin = config.pin.is_some(), allow = ?config.allow, "peet-host listening"
         );
 
+        // Off the tailnet. A failure here leaves the Tailscale path working.
+        let off_tailnet = match &config.broker {
+            Some(settings) => Some(OffTailnet::start(settings, &key, &config.name).await),
+            None => None,
+        };
+        let broker = off_tailnet.as_ref().and_then(|o| o.endpoint.clone());
+
         let listen = endpoint.local_addr()?.to_string();
         let state = Arc::new(HostState {
-            auth: Authoriser::new(config.allow.clone()),
+            host_key: key.public(),
+            auth: Authoriser::new(config.allow.clone(), config.allow_devices.clone()),
+            hub: ControlHub::new(config_path, off_tailnet.as_ref().map(|o| o.status.clone())),
             config,
             next_session: AtomicU64::new(0),
-            hub: ControlHub::new(config_path),
         });
         tokio::spawn(crate::control::serve(state.clone(), listen));
+        let (stop_mapping, mapping) = match off_tailnet {
+            Some(o) => o.spawn(&state),
+            None => (None, None),
+        };
 
         loop {
             tokio::select! {
@@ -250,7 +322,7 @@ mod host {
                     let state = state.clone();
                     tokio::spawn(async move {
                         match incoming.await {
-                            Ok(connection) => session::run(state, connection).await,
+                            Ok(connection) => session::run(state, Connection::Quinn(connection)).await,
                             Err(err) => tracing::debug!(%remote, %err, "connection failed before handshake"),
                         }
                     });
@@ -266,7 +338,108 @@ mod host {
             }
         }
         endpoint.close(0u32.into(), b"host shutting down");
+        // Take the router mapping down before the socket goes.
+        if let (Some(stop), Some(mapping)) = (stop_mapping, mapping) {
+            let _ = stop.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(4), mapping).await;
+        }
+        if let Some(broker) = &broker {
+            broker.close().await;
+        }
         endpoint.wait_idle().await;
         Ok(())
+    }
+
+    /// The iroh endpoint and the broker registration, from startup until the tasks that keep
+    /// them going are spawned.
+    struct OffTailnet {
+        endpoint: Option<Arc<BrokerEndpoint>>,
+        enrolment: Option<broker::Enrolment>,
+        first: Option<broker::Outcome>,
+        status: peet_control::BrokerStatus,
+        upnp: bool,
+    }
+
+    impl OffTailnet {
+        async fn start(settings: &BrokerSettings, key: &DeviceKey, name: &str) -> Self {
+            let enrolment = broker::Enrolment::new(settings, key, name);
+            // Register before binding: the relay admits registered keys only.
+            let first = match &enrolment {
+                Some(e) => Some(broker::first_registration(e).await),
+                None => None,
+            };
+            let endpoint = match BrokerEndpoint::bind(key, &settings.endpoint, true).await {
+                Ok(endpoint) => {
+                    tracing::info!(
+                        addrs = ?endpoint.local_addrs(),
+                        relay = %endpoint.relay().map_or_else(|| "none".to_string(), ToString::to_string),
+                        "listening off the tailnet"
+                    );
+                    Ok(Arc::new(endpoint))
+                }
+                Err(err) => {
+                    tracing::error!(%err, port = settings.endpoint.port, "could not listen off the tailnet; Tailscale connections still work");
+                    Err(err.to_string())
+                }
+            };
+            let status = broker::initial_status(
+                settings,
+                endpoint.as_ref().map(AsRef::as_ref).map_err(Clone::clone),
+                first.as_ref(),
+            );
+            Self {
+                endpoint: endpoint.ok(),
+                enrolment,
+                first,
+                status,
+                upnp: settings.upnp,
+            }
+        }
+
+        /// Starts accepting, registration, the relay watch and the port mapping. Returns
+        /// the mapping's stop switch and task, for an orderly shutdown.
+        fn spawn(
+            self,
+            state: &Arc<HostState>,
+        ) -> (
+            Option<tokio::sync::watch::Sender<bool>>,
+            Option<tokio::task::JoinHandle<()>>,
+        ) {
+            if let (Some(enrolment), Some(first)) = (self.enrolment, self.first) {
+                tokio::spawn(broker::keep_registered(
+                    state.clone(),
+                    enrolment,
+                    self.endpoint.clone(),
+                    first,
+                ));
+            }
+            let Some(endpoint) = self.endpoint else {
+                return (None, None);
+            };
+            tokio::spawn(accept_broker(state.clone(), endpoint.clone()));
+            tokio::spawn(broker::watch_relay(state.clone(), endpoint.clone()));
+            if !self.upnp {
+                return (None, None);
+            }
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(broker::map_port(state.clone(), endpoint, stopped));
+            (Some(stop), Some(task))
+        }
+    }
+
+    /// Hands connections from the iroh endpoint to the same session code as Tailscale's.
+    async fn accept_broker(state: Arc<HostState>, endpoint: Arc<BrokerEndpoint>) {
+        while let Some(incoming) = endpoint.accept().await {
+            let remote = incoming.remote();
+            let state = state.clone();
+            tokio::spawn(async move {
+                match incoming.accept().await {
+                    Ok(connection) => session::run(state, connection).await,
+                    Err(err) => {
+                        tracing::debug!(%remote, %err, "connection failed before handshake");
+                    }
+                }
+            });
+        }
     }
 }

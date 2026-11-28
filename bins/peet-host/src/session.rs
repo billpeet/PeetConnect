@@ -12,7 +12,7 @@ use peet_proto::{
     Capabilities, ClientHello, Codec, ControlMessage, Feature, InputEvent, RejectReason,
     ScreenshotResult, ServerHello, SessionId, SourceId, StreamKind, WindowChange, PROTOCOL_VERSION,
 };
-use peet_transport::{quinn, FramedRecv, FramedSend, TransportError};
+use peet_transport::{Connection, FramedRecv, FramedSend, TransportError};
 use tokio::sync::mpsc;
 
 use crate::auth::Authoriser;
@@ -24,6 +24,8 @@ use crate::stream::{Source, StreamParams, VideoStream};
 #[derive(Debug)]
 pub struct HostState {
     pub config: HostConfig,
+    /// This host's device key, presented to every viewer in its certificate.
+    pub host_key: peet_transport::PublicKey,
     pub auth: Authoriser,
     pub next_session: AtomicU64,
     pub hub: ControlHub,
@@ -31,11 +33,16 @@ pub struct HostState {
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub async fn run(state: Arc<HostState>, connection: quinn::Connection) {
-    let remote = connection.remote_address();
+pub async fn run(state: Arc<HostState>, connection: Connection) {
+    let remote = connection.path();
     match handshake(&state, &connection).await {
         Ok(Some((session_id, send, recv, identity, monitors))) => {
-            tracing::info!(%remote, session = session_id.0, who = %identity, "session started");
+            let device_key = connection.peer_key();
+            tracing::info!(
+                %remote, session = session_id.0, who = %identity,
+                device = %device_key.map_or_else(|| "none".to_string(), |k| k.fingerprint()),
+                "session started"
+            );
             let started = Instant::now();
             let kick = state.hub.register(peet_control::SessionInfo {
                 id: session_id.0,
@@ -43,6 +50,7 @@ pub async fn run(state: Arc<HostState>, connection: quinn::Connection) {
                 user: identity.user.clone(),
                 remote: remote.to_string(),
                 started_unix_ms: crate::control::now_unix_ms(),
+                device_key: device_key.map(|k| k.to_string()),
             });
             let reason =
                 match control_loop(&state, &connection, session_id, send, recv, monitors, &kick)
@@ -57,7 +65,7 @@ pub async fn run(state: Arc<HostState>, connection: quinn::Connection) {
         Ok(None) => {}
         Err(err) => tracing::warn!(%remote, %err, "handshake failed"),
     }
-    connection.close(0u32.into(), b"session ended");
+    connection.close(0, b"session ended");
 }
 
 type Handshake = (
@@ -69,8 +77,8 @@ type Handshake = (
 );
 
 /// Authorises the peer and exchanges hellos. `Ok(None)` means we rejected them politely.
-async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<Option<Handshake>> {
-    let remote = connection.remote_address();
+async fn handshake(state: &HostState, connection: &Connection) -> Result<Option<Handshake>> {
+    let remote = connection.path();
     let (kind, mut send, mut recv) =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, peet_transport::accept_bi(connection))
             .await
@@ -84,13 +92,13 @@ async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<
         .context("no hello within the handshake timeout")??
         .context("peer closed the control stream before hello")?;
 
-    let identity = match state.auth.authorise(remote).await {
+    let identity = match state.auth.authorise(connection).await {
         Ok(identity) => identity,
         Err(denied) => {
             tracing::warn!(%remote, client = %hello.client_name, %denied, "rejected");
             state
                 .hub
-                .rejected(remote.ip().to_string(), &format!("not allowed: {denied}"));
+                .rejected(peer_label(connection), &format!("not allowed: {denied}"));
             return reject(&mut send, connection, RejectReason::NotAuthorised).await;
         }
     };
@@ -151,14 +159,14 @@ async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<
 
 async fn reject(
     send: &mut FramedSend,
-    connection: &quinn::Connection,
+    connection: &Connection,
     reason: RejectReason,
 ) -> Result<Option<Handshake>> {
     let _ = send.send(&ServerHello::Rejected { reason }).await;
     let _ = send.finish();
     // Give the frame a moment to leave before closing the connection.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    connection.close(1u32.into(), format!("{reason:?}").as_bytes());
+    connection.close(1, format!("{reason:?}").as_bytes());
     Ok(None)
 }
 
@@ -171,7 +179,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn control_loop(
     state: &HostState,
-    connection: &quinn::Connection,
+    connection: &Connection,
     session_id: SessionId,
     mut send: FramedSend,
     mut recv: FramedRecv,
@@ -369,7 +377,7 @@ async fn control_loop(
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 return Ok("disconnected at the host");
             }
-            () = connection.closed_signal() => {
+            _ = connection.closed() => {
                 anyhow::bail!("connection closed");
             }
         }
@@ -424,11 +432,7 @@ fn clipboard_watcher(
 /// interactive desktop via `SendInput`. Injection runs on a dedicated blocking thread so a slow
 /// FFI call never stalls the async runtime, and so every event for a stream keeps the same
 /// desktop attachment.
-async fn accept_input_streams(
-    connection: quinn::Connection,
-    session_id: SessionId,
-    follow_desktop: bool,
-) {
+async fn accept_input_streams(connection: Connection, session_id: SessionId, follow_desktop: bool) {
     loop {
         match peet_transport::accept_uni(&connection).await {
             Ok((StreamKind::Input, recv)) => {
@@ -499,13 +503,14 @@ pub fn parse_backend(name: &str) -> Backend {
     }
 }
 
-/// `quinn::Connection::closed` as a unit future for `select!`.
-trait ClosedSignal {
-    fn closed_signal(&self) -> impl std::future::Future<Output = ()>;
-}
-
-impl ClosedSignal for quinn::Connection {
-    async fn closed_signal(&self) {
-        let _ = self.closed().await;
+/// Who a connection came from, for the tray's notices: the tailnet address, or the device key's
+/// fingerprint off the tailnet.
+fn peer_label(connection: &Connection) -> String {
+    match connection {
+        Connection::Quinn(c) => c.remote_address().ip().to_string(),
+        Connection::Iroh(_) => connection.peer_key().map_or_else(
+            || "unknown device".into(),
+            |k| format!("device {}", k.fingerprint()),
+        ),
     }
 }

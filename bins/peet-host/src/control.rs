@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use peet_control::{HostMessage, HostMode, HostStatus, Notice, Request, SessionInfo};
+use peet_control::{BrokerStatus, HostMessage, HostMode, HostStatus, Notice, Request, SessionInfo};
 use tokio::io::BufReader;
 use tokio::sync::{broadcast, Notify};
 
@@ -28,6 +28,8 @@ pub struct ControlHub {
     config_path: Option<PathBuf>,
     paused: AtomicBool,
     sessions: Mutex<BTreeMap<u64, Live>>,
+    /// `None` without a `[broker]` table.
+    broker: Mutex<Option<BrokerStatus>>,
     changes: broadcast::Sender<Change>,
     /// Signalled when a control client asks the (console) host to stop.
     pub shutdown: Notify,
@@ -40,11 +42,12 @@ struct Live {
 }
 
 impl ControlHub {
-    pub fn new(config_path: Option<PathBuf>) -> Self {
+    pub fn new(config_path: Option<PathBuf>, broker: Option<BrokerStatus>) -> Self {
         Self {
             config_path,
             paused: AtomicBool::new(false),
             sessions: Mutex::default(),
+            broker: Mutex::new(broker),
             changes: broadcast::channel(64).0,
             shutdown: Notify::new(),
         }
@@ -99,6 +102,24 @@ impl ControlHub {
         }
     }
 
+    /// Changes the broker status and, if that changed anything, tells control clients.
+    /// Returns whether it did. Does nothing without a broker.
+    pub fn update_broker(&self, f: impl FnOnce(&mut BrokerStatus)) -> bool {
+        let changed = {
+            let mut broker = self.broker.lock().expect("broker poisoned");
+            let Some(status) = broker.as_mut() else {
+                return false;
+            };
+            let before = status.clone();
+            f(status);
+            *status != before
+        };
+        if changed {
+            let _ = self.changes.send(Change::Status);
+        }
+        changed
+    }
+
     fn kick(&self, id: u64) {
         let sessions = self.sessions.lock().expect("sessions poisoned");
         if let Some(live) = sessions.get(&id) {
@@ -136,6 +157,8 @@ fn status(state: &HostState, listen: &str) -> HostStatus {
                 .display()
                 .to_string()
         }),
+        host_key: Some(state.host_key.to_string()),
+        broker: hub.broker.lock().expect("broker poisoned").clone(),
         sessions: hub
             .sessions
             .lock()
@@ -152,11 +175,11 @@ pub async fn serve(state: Arc<HostState>, listen: String) {
     let mut listener = match peet_control::ControlListener::bind() {
         Ok(listener) => listener,
         Err(err) => {
-            tracing::warn!(%err, pipe = peet_control::PIPE_NAME, "control pipe unavailable; the tray cannot see this host");
+            tracing::warn!(%err, pipe = peet_control::pipe_name(), "control pipe unavailable; the tray cannot see this host");
             return;
         }
     };
-    tracing::info!(pipe = peet_control::PIPE_NAME, "control pipe ready");
+    tracing::info!(pipe = peet_control::pipe_name(), "control pipe ready");
     loop {
         match listener.accept().await {
             Ok(pipe) => {

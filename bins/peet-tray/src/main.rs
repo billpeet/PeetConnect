@@ -14,6 +14,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod link;

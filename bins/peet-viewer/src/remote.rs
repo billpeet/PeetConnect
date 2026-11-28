@@ -459,15 +459,15 @@ async fn session(
     frames: mpsc::Sender<VideoFrame>,
 ) -> Result<SessionEnd> {
     set_message(shared, format!("resolving {}", config.target));
-    let addr = peet_core::resolve(&config.target).await?;
-    set_message(shared, format!("connecting to {addr}"));
+    let target = peet_core::resolve(&config.target).await?;
+    set_message(shared, format!("connecting to {target}"));
     let opts = ConnectOptions {
         pin: config.pin.clone(),
         ..ConnectOptions::default()
     };
-    let session = peet_core::connect(addr, opts)
+    let session = peet_core::connect(&target, opts)
         .await
-        .with_context(|| format!("connecting to {addr}"))?;
+        .with_context(|| format!("connecting to {target}"))?;
     let (info, control, mut events, guard) = session.split();
 
     // After a reconnect, go back to what the user was watching.

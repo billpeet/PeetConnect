@@ -1,13 +1,16 @@
 //! Who may connect.
 //!
-//! Tailscale has already proven which node sent a packet; tailscaled's `whois` tells us the
-//! node and the user behind it. We compare that identity with the allow-list. There is no
-//! password: the only secret is the optional PIN, which exists for the case where several
-//! people share one tailnet login.
+//! Over Tailscale, Tailscale has already proven which node sent a packet; tailscaled's `whois`
+//! tells us the node and the user behind it, and we compare that identity with the
+//! allow-list. On either path the peer has also proven its device key in the TLS handshake,
+//! and `[allow] devices` admits a key outright. Off the tailnet that is, for now, the only way
+//! in. There is no password yet: the only secret is the optional PIN, which exists for the
+//! case where several people share one tailnet login.
 
 use std::net::SocketAddr;
 
 use peet_tailscale::{LocalApi, TailscaleError};
+use peet_transport::{Connection, PublicKey};
 
 use crate::config::AllowConfig;
 
@@ -37,23 +40,48 @@ pub enum Denied {
     Unknown { addr: SocketAddr, reason: String },
     #[error("{0} is not on the allow-list")]
     NotAllowed(Identity),
+    #[error("device {} is not on the allow-list", .0.fingerprint())]
+    UnknownDevice(PublicKey),
 }
 
 #[derive(Debug)]
 pub struct Authoriser {
     api: LocalApi,
     allow: AllowConfig,
+    devices: Vec<PublicKey>,
 }
 
 impl Authoriser {
-    pub fn new(allow: AllowConfig) -> Self {
+    pub fn new(allow: AllowConfig, devices: Vec<PublicKey>) -> Self {
         Self {
             api: LocalApi::new(),
             allow,
+            devices,
         }
     }
 
-    pub async fn authorise(&self, remote: SocketAddr) -> Result<Identity, Denied> {
+    /// Over Tailscale the tailnet identity comes first, because it names the user and node; a
+    /// device rule is the fallback. Off the tailnet only device rules apply.
+    pub async fn authorise(&self, connection: &Connection) -> Result<Identity, Denied> {
+        let key = connection.peer_key();
+        let denied = match connection {
+            Connection::Quinn(c) => match self.authorise_tailnet(c.remote_address()).await {
+                Ok(identity) => return Ok(identity),
+                Err(denied) => denied,
+            },
+            Connection::Iroh(_) => Denied::UnknownDevice(key.expect("iroh always names the peer")),
+        };
+        match key.filter(|k| self.devices.contains(k)) {
+            Some(key) => Ok(Identity {
+                node: format!("device {}", key.fingerprint()),
+                user: None,
+                tags: Vec::new(),
+            }),
+            None => Err(denied),
+        }
+    }
+
+    async fn authorise_tailnet(&self, remote: SocketAddr) -> Result<Identity, Denied> {
         if remote.ip().is_loopback() {
             if self.allow.local {
                 return Ok(Identity {

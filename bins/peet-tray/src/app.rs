@@ -65,6 +65,7 @@ const CMD_QUIT: usize = 8;
 const CMD_UPDATE_NOW: usize = 9;
 const CMD_UPDATE_CHECK: usize = 10;
 const CMD_UPDATE_AUTO: usize = 11;
+const CMD_COPY_ID: usize = 12;
 const SESSION_BASE: usize = 100;
 
 /// Icon resources embedded by build.rs.
@@ -540,6 +541,12 @@ impl App {
                     &format!("PeetConnect {VERSION}: {}{service}{host_version}", s.name),
                 )?;
                 item(MF_STRING | MF_GRAYED, 0, &state_line(s))?;
+                if let Some(broker) = &s.broker {
+                    item(MF_STRING | MF_GRAYED, 0, &shorten(&broker.summary()))?;
+                    if let Some(id) = broker.host_id {
+                        item(MF_STRING, CMD_COPY_ID, &format!("Copy host ID {id}"))?;
+                    }
+                }
                 separator()?;
                 if s.sessions.is_empty() {
                     item(MF_STRING | MF_GRAYED, 0, "No viewers connected")?;
@@ -682,6 +689,14 @@ impl App {
                 }
             }
             CMD_LOG => return log_path(status.as_ref()).map(Deferred::Open),
+            CMD_COPY_ID => {
+                let id = status.and_then(|s| s.broker).and_then(|b| b.host_id);
+                if let Some(id) = id {
+                    if let Err(err) = crate::clipboard::set_text(self.hwnd, &id.to_string()) {
+                        self.balloon("Could not copy the host ID", &format!("{err:#}"));
+                    }
+                }
+            }
             CMD_AUTOSTART => {
                 if let Err(err) = host::set_autostart(!host::autostart_enabled()) {
                     self.balloon("Could not change Start with Windows", &format!("{err:#}"));
@@ -785,13 +800,16 @@ fn update_line(status: &Status) -> Option<String> {
         } => Some(format!("PeetConnect {version} installs shortly")),
         Status::Ready { version, .. } => Some(format!("PeetConnect {version} is ready to install")),
         Status::Installing { version } => Some(format!("Installing PeetConnect {version}…")),
-        Status::Failed { message, .. } => {
-            let mut line = format!("Update failed: {message}");
-            if line.chars().count() > 80 {
-                line = line.chars().take(79).collect::<String>() + "…";
-            }
-            Some(line)
-        }
+        Status::Failed { message, .. } => Some(shorten(&format!("Update failed: {message}"))),
+    }
+}
+
+/// Cuts a menu line to 80 characters.
+fn shorten(line: &str) -> String {
+    if line.chars().count() > 80 {
+        line.chars().take(79).collect::<String>() + "…"
+    } else {
+        line.to_string()
     }
 }
 
@@ -803,7 +821,10 @@ fn tooltip(s: &HostStatus) -> String {
         [one] => format!("Viewed by {}", one.describe()),
         many => format!("{} viewers connected", many.len()),
     };
-    format!("PeetConnect: {}\n{detail}", s.name)
+    match s.broker.as_ref().and_then(|b| b.host_id) {
+        Some(id) => format!("PeetConnect: {}\nID {id}\n{detail}", s.name),
+        None => format!("PeetConnect: {}\n{detail}", s.name),
+    }
 }
 
 /// Title and body for a batch of notices, or `None` when there is nothing to say.
@@ -883,6 +904,7 @@ mod tests {
             user: user.map(Into::into),
             remote: String::new(),
             started_unix_ms: 0,
+            device_key: None,
         }
     }
 
