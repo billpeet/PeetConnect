@@ -221,6 +221,13 @@ enum Command {
         /// Remove the broker from this user's client.toml.
         #[arg(long, conflicts_with_all = ["url", "token"])]
         clear: bool,
+        /// Change the machine-wide client.toml in %ProgramData%, the default for every user
+        /// (needs an elevated prompt). Does not register.
+        #[arg(long)]
+        machine: bool,
+        /// Only write the settings; register on first use instead.
+        #[arg(long)]
+        no_register: bool,
     },
     /// List the computers this device has connected to, with their keys and broker IDs, and
     /// whether the broker says each is online.
@@ -756,8 +763,15 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Command::Broker { url, token, clear } => {
-            broker_command(url, token, clear, cli.json).await?;
+        Command::Broker {
+            url,
+            token,
+            clear,
+            machine,
+            no_register,
+        } => {
+            let register = !(machine || no_register);
+            broker_command(url, token, clear, machine, register, cli.json).await?;
         }
         Command::Hosts => hosts_command(cli.json).await?,
         Command::Version => {
@@ -889,13 +903,20 @@ fn device_key() -> std::sync::Arc<peet_core::DeviceKey> {
         .unwrap_or_else(peet_core::client_key)
 }
 
+#[allow(clippy::fn_params_excessive_bools)] // straight from independent command-line switches
 async fn broker_command(
     url: Option<String>,
     token: Option<String>,
     clear: bool,
+    machine: bool,
+    register: bool,
     json: bool,
 ) -> Result<()> {
-    let path = peet_core::ClientConfig::user_path().context("no local application data folder")?;
+    let path = if machine {
+        peet_core::ClientConfig::machine_path()
+    } else {
+        peet_core::ClientConfig::user_path().context("no local application data folder")?
+    };
     if clear || url.is_some() || token.is_some() {
         let mut config = peet_core::ClientConfig::read(&path)?.unwrap_or_default();
         if clear {
@@ -914,14 +935,28 @@ async fn broker_command(
             }
         }
         config.write(&path)?;
+        // Viewers trust the machine-wide file only when Administrators own it and its folder.
+        let trusted = |p: &std::path::Path| peet_core::config::owned_by_administrators(p);
+        if machine && !(trusted(&path) && path.parent().is_some_and(trusted)) {
+            let _ = std::fs::remove_file(&path);
+            // A folder this user just made would block the elevated run too; remove it if empty.
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            anyhow::bail!(
+                "{} must belong to Administrators, or viewers ignore it: run this from an \
+                 elevated prompt (and if this user created the folder, delete it first)",
+                path.display()
+            );
+        }
         if !json {
             println!("wrote {}", path.display());
         }
     }
     let broker = effective_broker()?;
     let registered = match &broker {
-        Some(broker) => Some(peet_core::register(broker, &device_key()).await),
-        None => None,
+        Some(broker) if register => Some(peet_core::register(broker, &device_key()).await),
+        _ => None,
     };
     if json {
         print_json(&serde_json::json!({
@@ -944,7 +979,10 @@ async fn broker_command(
             println!("broker       {}", broker.url);
             println!("this device  not registered: {err}");
         }
-        (Some(_), None) => unreachable!("a broker is always asked"),
+        (Some(broker), None) => {
+            println!("broker       {}", broker.url);
+            println!("this device  registers on first use");
+        }
     }
     Ok(())
 }

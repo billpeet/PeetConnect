@@ -28,7 +28,9 @@ iroh's captive-portal probe, so plain HTTP can redirect to HTTPS.
 
 ## Enrolling a host
 
-Create a token and put it in the host's `host.toml`:
+Create a token (see Administration) and give it to whoever sets up the device. The installer
+asks for the broker URL and token; by hand, `peet-host --set-broker <url> --broker-token <token>`
+writes them into the host's `host.toml`:
 
 ```toml
 [broker]

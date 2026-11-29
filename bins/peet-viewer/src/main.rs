@@ -36,7 +36,7 @@ struct Cli {
     /// How to reach hosts: `auto` (Tailscale when it answers, otherwise the broker),
     /// `tailscale` or `broker`. For testing.
     #[arg(long, default_value = "auto")]
-    via: peet_core::Via,
+    via: String,
     /// Monitor ID to show or capture; default is the primary.
     #[arg(long)]
     monitor: Option<u32>,
@@ -279,7 +279,7 @@ mod app {
             pin: cli.pin.clone(),
             password: cli.password.clone(),
             request_access: cli.request_access,
-            via: cli.via,
+            via: cli.via.parse().map_err(anyhow::Error::msg)?,
             monitor: cli.monitor,
             window: cli.window.clone(),
             fps: cli.fps.unwrap_or(config.fps),

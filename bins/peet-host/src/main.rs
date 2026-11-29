@@ -97,8 +97,12 @@ pub struct Cli {
     /// Remove the password, and exit. Devices already paired stay paired.
     #[arg(long)]
     clear_password: bool,
-    /// With --set-password or --clear-password: change the service's configuration in
-    /// %ProgramData% (needs an elevated prompt) instead of this user's.
+    /// Set the broker this host registers with (and --broker-token, if given) in the
+    /// configuration file, keeping the rest of it, and exit. Restart the host afterwards.
+    #[arg(long, value_name = "URL", conflicts_with_all = ["set_password", "clear_password"])]
+    set_broker: Option<String>,
+    /// With --set-password, --clear-password or --set-broker: change the service's
+    /// configuration in %ProgramData% (needs an elevated prompt) instead of this user's.
     #[arg(long)]
     for_service: bool,
 }
@@ -112,13 +116,16 @@ impl Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if cli.set_password || cli.clear_password {
+    if cli.set_password || cli.clear_password || cli.set_broker.is_some() {
         // Before the configuration is read: a broken password line is one reason to be here.
         let path = cli
             .config
             .clone()
             .or_else(|| config::default_path(cli.for_service))
             .context("no folder for the configuration file")?;
+        if let Some(url) = &cli.set_broker {
+            return broker_command(url, cli.broker_token.as_deref(), &path, cli.for_service);
+        }
         return password_command(cli.set_password, &path, cli.for_service);
     }
     // The service and its worker have no console: they log to %ProgramData%\PeetConnect\logs.
@@ -176,6 +183,25 @@ fn password_command(set: bool, path: &Path, machine: bool) -> anyhow::Result<()>
     } else {
         println!("Password removed from {}.", path.display());
     }
+    println!("Restart the host (or the PeetConnect service) for it to take effect.");
+    Ok(())
+}
+
+/// `--set-broker`.
+fn broker_command(
+    url: &str,
+    token: Option<&str>,
+    path: &Path,
+    machine: bool,
+) -> anyhow::Result<()> {
+    config::write_broker(path, url, token)?;
+    #[cfg(windows)]
+    if machine {
+        machine::secure_config(path)?;
+    }
+    #[cfg(not(windows))]
+    let _ = machine;
+    println!("Broker set in {}.", path.display());
     println!("Restart the host (or the PeetConnect service) for it to take effect.");
     Ok(())
 }

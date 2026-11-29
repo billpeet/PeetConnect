@@ -204,7 +204,10 @@ async fn pair(
         tracing::info!(%who, "rejected: turned away at the prompt a short while ago");
         return Ok(Paired::Rejected(RejectReason::Denied));
     }
-    let can_accept = broker.accept_prompt && state.hub.can_ask() && crate::desktop::unlocked();
+    let can_accept = broker.accept_prompt
+        && state.hub.can_ask()
+        && crate::desktop::unlocked()
+        && state.auth.failures.prompt_allowed();
     let mut methods = Vec::new();
     if broker.password.is_some() {
         methods.push(AuthMethod::Password);
@@ -318,12 +321,14 @@ async fn accept_prompt(
         _ = connection.closed() => {
             tracing::info!(%who, request = id, "viewer gave up waiting");
             state.hub.end_request(id);
+            state.auth.failures.prompt_unanswered();
             return Ok(Paired::Gone);
         }
     };
     // Otherwise it timed out, or the request was withdrawn.
     let Ok(Ok(answer)) = answer else {
         state.hub.end_request(id);
+        state.auth.failures.prompt_unanswered();
         tracing::info!(%who, request = id, "nobody answered");
         state.hub.rejected(who, "nobody answered the prompt");
         return Ok(Paired::Rejected(RejectReason::NoAnswer));
@@ -335,6 +340,7 @@ async fn accept_prompt(
     match answer {
         AccessAnswer::Deny => {
             state.auth.failures.denied(&key);
+            state.auth.failures.prompt_unanswered();
             tracing::info!(%who, "turned away at the host");
             Ok(Paired::Rejected(RejectReason::Denied))
         }

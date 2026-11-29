@@ -411,16 +411,31 @@ pub fn write_password(
     path: &Path,
     verifier: Option<&peet_transport::password::Verifier>,
 ) -> Result<bool> {
+    edit_broker(path, &[("password", verifier.map(ToString::to_string))])
+}
+
+/// Sets `[broker] url` and, when given, `token` (what the installer asks for), like
+/// [`write_password`]. Returns whether the file had a `[broker]` table before.
+pub fn write_broker(path: &Path, url: &str, token: Option<&str>) -> Result<bool> {
+    url.parse::<peet_transport::RelayUrl>()
+        .map_err(|_| anyhow::anyhow!("{url:?} is not a broker URL (expected https://...)"))?;
+    let mut edits = vec![("url", Some(url.to_string()))];
+    if let Some(token) = token {
+        edits.push(("token", Some(token.to_string())));
+    }
+    edit_broker(path, &edits)
+}
+
+/// Sets (`Some`) or removes (`None`) keys of the `[broker]` table in place, creating the file
+/// or the table as needed. Returns whether the file had a `[broker]` table before.
+fn edit_broker(path: &Path, edits: &[(&str, Option<String>)]) -> Result<bool> {
     let (text, existed) = match std::fs::read_to_string(path) {
         Ok(text) => (text, true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // A new file: the template header, then the table (toml_edit would put a table
-            // added to a comment-only document above the comments).
+            // A new file: the template header, then an empty table (toml_edit would put a
+            // table added to a comment-only document above the comments).
             let text = FileConfig {
-                broker: verifier.map(|v| BrokerConfig {
-                    password: Some(v.to_string()),
-                    ..BrokerConfig::default()
-                }),
+                broker: Some(BrokerConfig::default()),
                 ..FileConfig::default()
             }
             .to_file_text()?;
@@ -432,18 +447,20 @@ pub fn write_password(
         .parse()
         .with_context(|| format!("parsing {}", path.display()))?;
     let had_broker = existed && doc.contains_key("broker");
-    match verifier {
-        Some(verifier) => {
-            let broker = doc
-                .entry("broker")
-                .or_insert_with(toml_edit::table)
-                .as_table_like_mut()
-                .context("[broker] in the configuration is not a table")?;
-            broker.insert("password", toml_edit::value(verifier.to_string()));
-        }
-        None => {
-            if let Some(broker) = doc.get_mut("broker").and_then(|b| b.as_table_like_mut()) {
-                broker.remove("password");
+    for (key, value) in edits {
+        match value {
+            Some(value) => {
+                let broker = doc
+                    .entry("broker")
+                    .or_insert_with(toml_edit::table)
+                    .as_table_like_mut()
+                    .context("[broker] in the configuration is not a table")?;
+                broker.insert(key, toml_edit::value(value.clone()));
+            }
+            None => {
+                if let Some(broker) = doc.get_mut("broker").and_then(|b| b.as_table_like_mut()) {
+                    broker.remove(key);
+                }
             }
         }
     }
@@ -489,6 +506,14 @@ mod tests {
         write_password(&path, None).unwrap();
         let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file.broker.unwrap().password, None);
+
+        // The broker settings go in beside the password.
+        assert!(write_broker(&path, "https://other.example", Some("pbt_x")).unwrap());
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let broker = file.broker.unwrap();
+        assert_eq!(broker.url.as_deref(), Some("https://other.example"));
+        assert_eq!(broker.token.as_deref(), Some("pbt_x"));
+        assert!(write_broker(&path, "not a url", None).is_err());
 
         // A new file gets the template header and a [broker] table.
         let fresh = dir.join("fresh.toml");

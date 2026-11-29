@@ -737,6 +737,7 @@ stays contained. The MTU setting stays quinn-only; iroh manages its own.
    **Done 2026-11-28**, notes below.
 7. Viewer, CLI and MCP as above. **Done 2026-11-30**, notes below.
 8. Installer page for broker URL and token (both install modes), docs, release 0.5.0.
+   **Built 2026-11-30**, notes below; the release itself waits for the merge.
 
 *Exit.* From DESKTOP-ER4U7GP, with the Tailscale path forced off, the viewer reaches FUTURA-GPC by
 ID, both direct and with the relay forced, after pairing each of the three ways. A host reached
@@ -1328,6 +1329,48 @@ this. Every connection below used `--via broker` unless it says Tailscale.
 - **Not met: the service worker registering again after a session switch.** Neither machine's
   user is an administrator, so the service cannot be installed; this joins the M4 and M7 service
   checks that wait for one.
+
+*Work item 8 (2026-11-30)*: installer, docs, release preparation.
+- **Installer page** "Reach computers off the tailnet" (after the service page, both modes,
+  skipped on `/UPDATE`): broker URL and enrolment token, both optional; the URL must start with
+  `https://` or `http://`, and a token needs a URL. Silent: `/BROKERURL=` and `/BROKERTOKEN=`.
+  - Host side: per-user, `peet-host --set-broker <url> --broker-token <token>` as the installing
+    user (their console host's `%APPDATA%` host.toml). Per-machine with the service: `--install`
+    gets `--broker-url`/`--broker-token` when it creates the service's host.toml, otherwise
+    `--set-broker --for-service`, before the service starts. Per-machine without the service: the
+    installing user's console-host file.
+  - Client side: per-user, `peet broker --url --token --no-register` as the installing user;
+    per-machine, `peet broker --machine` into `%ProgramData%\PeetConnect\client.toml`.
+- **`peet-host --set-broker URL [--broker-token T] [--for-service]`** edits `[broker]` in place
+  with toml_edit like `--set-password` (shared `edit_broker`), validating the URL.
+- **`peet broker --machine` and `--no-register`.**
+- **Machine-wide client settings are trusted only from Administrators.** Testing `--machine`
+  unelevated showed that any user can create `%ProgramData%\PeetConnect` (nothing had yet) and
+  write a client.toml there that every user's viewer would read: one user could send everyone's
+  viewer to a broker of their choosing. `ClientConfig::load` now ignores the machine file (with a
+  warning) unless both it and its folder are owned by SYSTEM or Administrators
+  (`config::owned_by_administrators`, `GetNamedSecurityInfoW`). `peet broker --machine` refuses,
+  and removes what it wrote and an empty folder it made, when that does not hold.
+- **Accept prompts are rate limited.** After five prompts in 10 minutes that ended without a yes
+  (declined, unanswered, or the viewer left), the host stops offering the prompt until the oldest
+  ages out (`auth::UNANSWERED_PROMPTS`). Accepted prompts do not count. A stranger can still
+  cost the person five dialogs per 10 minutes; the password stays offered.
+- **Docs.** README: the broker in the introduction and layout, a section "Off the tailnet: the
+  broker" (setup by installer or by hand, the three ways in, pinning, the CLI), the MCP tool list.
+  `bins/peet-broker/README.md`: tokens via the installer or `--set-broker`. PACKAGING.md: the
+  broker page. CHANGELOG: the 0.5.0 notes under Unreleased.
+- **Verified:** `cargo xtask dist` built the installer (Inno Setup 6.7.3, installed per-user with
+  winget for this); the wizard showed the broker page after Tasks (driven with UI Automation,
+  cancelled before installing; the installed 0.4.3 was untouched). `--set-broker` on a new file
+  (template header plus `[broker]`), a bad URL refused, the edit beside a password (unit test).
+  The ownership check: a user's file refused, `%ProgramData%` accepted (unit test);
+  `peet broker --machine` unelevated refused and left nothing behind.
+- **Not verified:** an actual install with the page filled in, in either mode (it would replace
+  this machine's 0.4.3; the per-machine path needs an administrator anyway), and the wizard's URL
+  check (its edit boxes are not reachable through UI Automation).
+- **Sizes (release, this build):** peet-host 18.2 MB, peet 16.5 MB, peet-viewer 23.6 MB,
+  peet-tray 1.4 MB; the installer is 17.7 MB (about 10 MB for 0.4). `opt-level = "s"` for the
+  iroh and noq crates was not tried.
 
 Clean-up when M9 lands: remove the `peet-relay-spike` folder on futura (the stack is already down)
 and the "PeetConnect iroh spike" firewall rule on FUTURA-GPC. Revoke the development token if it

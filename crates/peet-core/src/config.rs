@@ -8,7 +8,9 @@
 //!
 //! The user's file (`%LOCALAPPDATA%\PeetConnect\client.toml`, beside `client.key`) wins over the
 //! machine-wide one (`%ProgramData%\PeetConnect\client.toml`), which a per-machine install
-//! writes for every user.
+//! writes for every user. Any user may create folders under `%ProgramData%`, so the machine
+//! file counts only when it and its folder belong to SYSTEM or Administrators: otherwise one
+//! user could point everyone else's viewer at a broker of their choosing.
 
 use std::path::{Path, PathBuf};
 
@@ -75,15 +77,27 @@ impl ClientConfig {
     /// The user's settings, falling back to the machine's: whichever file exists first. A file
     /// that exists but cannot be read is an error, never silently skipped.
     pub fn load() -> Result<Self, ConfigError> {
-        for path in Self::user_path()
-            .into_iter()
-            .chain(std::iter::once(Self::machine_path()))
+        if let Some(config) = Self::user_path()
+            .map(|path| Self::read(&path))
+            .transpose()?
+            .flatten()
         {
-            if let Some(config) = Self::read(&path)? {
-                return Ok(config);
-            }
+            return Ok(config);
         }
-        Ok(Self::default())
+        let machine = Self::machine_path();
+        if !machine.exists() {
+            return Ok(Self::default());
+        }
+        if !owned_by_administrators(&machine)
+            || !machine.parent().is_some_and(owned_by_administrators)
+        {
+            tracing::warn!(
+                path = %machine.display(),
+                "ignoring the machine-wide client settings: they do not belong to Administrators"
+            );
+            return Ok(Self::default());
+        }
+        Ok(Self::read(&machine)?.unwrap_or_default())
     }
 
     /// Like [`ClientConfig::load`], but a broken file is logged and treated as empty.
@@ -138,6 +152,48 @@ impl ClientConfig {
     }
 }
 
+/// Whether SYSTEM or the Administrators group owns `path`.
+#[cfg(windows)]
+pub fn owned_by_administrators(path: &Path) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::{
+        IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+    let name = HSTRING::from(path.as_os_str());
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `name` is a valid path string; on success `owner` points into `descriptor`, which
+    // is freed below after the last use of `owner`.
+    unsafe {
+        let result = GetNamedSecurityInfoW(
+            &name,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut descriptor,
+        );
+        if result != ERROR_SUCCESS {
+            return false;
+        }
+        let trusted = IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool();
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        trusted
+    }
+}
+
+/// Elsewhere the machine-wide folder is not used.
+#[cfg(not(windows))]
+pub fn owned_by_administrators(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +219,15 @@ mod tests {
             Err(ConfigError::BadUrl(_))
         ));
         assert_eq!(ClientConfig::read(&dir.join("missing.toml")).unwrap(), None);
+        // This user made the file, so it would not count as machine-wide settings.
+        assert!(!owned_by_administrators(&path));
+        // %ProgramData% itself belongs to SYSTEM.
+        #[cfg(windows)]
+        assert!(owned_by_administrators(
+            peet_transport::identity::machine_dir()
+                .parent()
+                .expect("ProgramData")
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

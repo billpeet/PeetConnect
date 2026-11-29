@@ -192,6 +192,11 @@ pub const PER_DEVICE: usize = 5;
 pub const ALL_DEVICES: usize = 20;
 /// How long a device someone at the host turned away is refused without asking again.
 const DENIED_FOR: Duration = Duration::from_mins(10);
+/// Accept prompts that ended without a yes (declined, unanswered, or the viewer left) in the
+/// window, after which the host stops offering the prompt until the oldest ages out. Anyone
+/// who can reach the host's port can ask, with a new key each time, so without this a stranger
+/// could keep a dialog on the screen.
+pub const UNANSWERED_PROMPTS: usize = 5;
 
 /// Failed password attempts and recent refusals at the accept prompt.
 #[derive(Debug, Default)]
@@ -203,6 +208,8 @@ pub struct Failures {
 struct FailureLog {
     passwords: Vec<(Instant, PublicKey)>,
     denied: HashMap<PublicKey, Instant>,
+    /// Prompts that ended without a yes.
+    prompts: Vec<Instant>,
 }
 
 impl FailureLog {
@@ -211,6 +218,8 @@ impl FailureLog {
             .retain(|(at, _)| now.saturating_duration_since(*at) < WINDOW);
         self.denied
             .retain(|_, at| now.saturating_duration_since(*at) < DENIED_FOR);
+        self.prompts
+            .retain(|at| now.saturating_duration_since(*at) < WINDOW);
     }
 }
 
@@ -243,6 +252,31 @@ impl Failures {
     pub fn denied(&self, key: &PublicKey) {
         let mut log = self.inner.lock().expect("failures poisoned");
         log.denied.insert(*key, Instant::now());
+    }
+
+    /// Whether the accept prompt may be offered: fewer than [`UNANSWERED_PROMPTS`] ended
+    /// without a yes in the window.
+    pub fn prompt_allowed(&self) -> bool {
+        self.prompt_allowed_at(Instant::now())
+    }
+
+    fn prompt_allowed_at(&self, now: Instant) -> bool {
+        let mut log = self.inner.lock().expect("failures poisoned");
+        log.prune(now);
+        log.prompts.len() < UNANSWERED_PROMPTS
+    }
+
+    /// An accept prompt ended without a yes.
+    pub fn prompt_unanswered(&self) {
+        self.prompt_unanswered_at(Instant::now());
+    }
+
+    fn prompt_unanswered_at(&self, now: Instant) {
+        self.inner
+            .lock()
+            .expect("failures poisoned")
+            .prompts
+            .push(now);
     }
 
     /// Whether `key` was turned away at the prompt recently, so it is refused without asking.
@@ -285,6 +319,18 @@ mod tests {
             failures.password_locked_at(&key(2), start),
             "a fresh key is locked out too"
         );
+    }
+
+    #[test]
+    fn prompts_stop_after_too_many_without_a_yes() {
+        let failures = Failures::default();
+        let start = Instant::now();
+        for _ in 0..UNANSWERED_PROMPTS {
+            assert!(failures.prompt_allowed_at(start));
+            failures.prompt_unanswered_at(start);
+        }
+        assert!(!failures.prompt_allowed_at(start));
+        assert!(failures.prompt_allowed_at(start + WINDOW));
     }
 
     #[test]
