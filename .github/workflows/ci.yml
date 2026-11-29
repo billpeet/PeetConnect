@@ -29,3 +29,16 @@ jobs:
       # Stage and zip what would ship, so packaging breakage shows before a release.
       - if: runner.os == 'Windows'
         run: cargo xtask dist --no-build --no-installer
+
+  # The broker ships as a Linux image; make sure it still builds.
+  broker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: bins/peet-broker/Dockerfile
+          push: false
+          tags: peet-broker:ci

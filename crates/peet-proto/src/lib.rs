@@ -8,7 +8,7 @@
 //!
 //! | Stream        | Direction        | Payload                                  |
 //! |---------------|------------------|------------------------------------------|
-//! | control       | bidirectional    | [`ClientHello`] / [`ServerHello`], then [`ControlMessage`] |
+//! | control       | bidirectional    | [`ClientHello`] / [`ServerHello`] (and [`ClientAuth`]), then [`ControlMessage`] |
 //! | video[n]      | host to viewer   | [`VideoFrame`] per source (monitor or window) |
 //! | input         | viewer to host   | [`InputEvent`]                            |
 //! | clipboard     | bidirectional    | [`ClipboardMessage`]                      |
@@ -27,7 +27,13 @@ pub mod frame;
 ///
 /// v2: video streams, keyframe requests, stats and screenshots name a [`SourceId`] (monitor
 /// or window) instead of a monitor; window listing and window change messages.
-pub const PROTOCOL_VERSION: u16 = 2;
+///
+/// v3: pairing off the tailnet. [`ServerHello::AuthRequired`] and [`ClientAuth`] (a SPAKE2
+/// password exchange or the host's accept prompt), the host's broker ID in
+/// [`ServerHello::Accepted`], and the reject reasons that go with them. The shapes of
+/// [`ClientHello`] and [`ServerHello::Rejected`] are unchanged, so a v2 peer still reads the
+/// version mismatch.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Default UDP port the host listens on.
 pub const DEFAULT_PORT: u16 = 7735;
@@ -197,6 +203,7 @@ pub struct ClientHello {
     pub pin: Option<String>,
 }
 
+/// Why the host turned a viewer away. New reasons go at the end: postcard encodes the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RejectReason {
     UnsupportedProtocolVersion,
@@ -204,12 +211,43 @@ pub enum RejectReason {
     PinRequired,
     PinIncorrect,
     NoCommonCodec,
+    /// The host is busy: another viewer is already waiting at its accept prompt.
     Busy,
     /// Someone at the host has paused new connections.
     Paused,
+    /// Someone at the host declined the connection.
+    Denied,
+    /// The host would ask, but nobody is there to answer: no tray, or the computer is locked.
+    NoOneToAccept,
+    /// Nobody answered the accept prompt in time.
+    NoAnswer,
+    /// The password was wrong.
+    PasswordIncorrect,
+    /// Too many wrong passwords; the host refuses password attempts for a while.
+    PasswordLockedOut,
 }
 
-/// Reply to [`ClientHello`], host to viewer.
+/// How an unpaired device can get in. Offered in [`ServerHello::AuthRequired`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuthMethod {
+    /// The host's unattended-access password, proven with SPAKE2 ([`ClientAuth::Password`]).
+    Password,
+    /// Someone at the host clicks Accept ([`ClientAuth::RequestAccept`]).
+    Accept,
+}
+
+/// How the viewer turns the password into the SPAKE2 secret: Argon2id with these settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordParams {
+    pub salt: Vec<u8>,
+    /// Memory in KiB.
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+/// Host to viewer, on the control stream: the reply to [`ClientHello`], and the host's side of
+/// the authentication exchange. The viewer reads these until `Accepted` or `Rejected`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerHello {
     Accepted {
@@ -219,10 +257,41 @@ pub enum ServerHello {
         codec: Codec,
         capabilities: Capabilities,
         monitors: Vec<MonitorInfo>,
+        /// The host's ID at its broker, so a viewer that met it over Tailscale can find it off
+        /// the tailnet later.
+        broker_id: Option<u32>,
     },
     Rejected {
         reason: RejectReason,
     },
+    /// The host does not know this device. The viewer answers with a [`ClientAuth`] for one of
+    /// `methods`, or hangs up.
+    AuthRequired {
+        host_name: String,
+        methods: Vec<AuthMethod>,
+        /// Present when `methods` has [`AuthMethod::Password`].
+        password: Option<PasswordParams>,
+    },
+    /// The host's SPAKE2 message, after [`ClientAuth::Password`].
+    Spake {
+        message: Vec<u8>,
+    },
+    /// The host's key confirmation, after a correct [`ClientAuth::Confirm`]. It proves the host
+    /// knows the password too; `Accepted` or a rejection (a PIN, say) follows.
+    SpakeConfirm {
+        mac: Vec<u8>,
+    },
+}
+
+/// Viewer to host, on the control stream after [`ServerHello::AuthRequired`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientAuth {
+    /// Start the password exchange with the viewer's SPAKE2 message.
+    Password { message: Vec<u8> },
+    /// The viewer's key confirmation, after [`ServerHello::Spake`].
+    Confirm { mac: Vec<u8> },
+    /// Ask someone at the host to accept. The host answers within a minute or so.
+    RequestAccept,
 }
 
 /// Messages on the control stream after the handshake, either direction.
@@ -433,6 +502,16 @@ mod tests {
         let bytes = postcard::to_stdvec(&hello).unwrap();
         let back: ClientHello = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(hello, back);
+    }
+
+    #[test]
+    fn v2_peers_still_read_a_version_mismatch() {
+        // Variant indices, not names, go on the wire: these must never move.
+        let bytes = postcard::to_stdvec(&ServerHello::Rejected {
+            reason: RejectReason::UnsupportedProtocolVersion,
+        })
+        .unwrap();
+        assert_eq!(bytes, [1, 0]);
     }
 
     #[test]

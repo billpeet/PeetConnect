@@ -38,6 +38,37 @@ pub fn embed(description: &str) {
 ///
 /// As [`embed`], and when an icon file is missing.
 pub fn embed_with_icons(description: &str, extra: &[(u16, &str)]) {
+    embed_resources(description, extra, false);
+}
+
+/// [`embed_with_icons`] plus an application manifest that binds Common Controls 6. Task
+/// dialogs (`TaskDialogIndirect`) exist only there; without the manifest an executable that
+/// imports them does not start.
+///
+/// # Panics
+///
+/// As [`embed_with_icons`].
+pub fn embed_with_icons_and_common_controls(description: &str, extra: &[(u16, &str)]) {
+    embed_resources(description, extra, true);
+}
+
+const COMMON_CONTROLS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+        processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
+
+fn embed_resources(description: &str, extra: &[(u16, &str)], common_controls: bool) {
     let mut icons = vec![(1, asset_path("peetconnect.ico"))];
     for &(id, file) in extra {
         assert_ne!(id, 1, "icon resource 1 is the app icon");
@@ -53,14 +84,17 @@ pub fn embed_with_icons(description: &str, extra: &[(u16, &str)]) {
     let name = env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME is set for build scripts");
     let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION is set");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set for build scripts"));
-    let rc_path = out_dir.join("peetconnect.rc");
-    fs::write(
-        &rc_path,
-        resource_script(&icons, &name, &version, description),
-    )
-    .expect("write resource script");
+    let script_path = out_dir.join("peetconnect.rc");
+    let mut script = resource_script(&icons, &name, &version, description);
+    if common_controls {
+        let manifest = out_dir.join("peetconnect.manifest");
+        fs::write(&manifest, COMMON_CONTROLS_MANIFEST).expect("write manifest");
+        // 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST.
+        let _ = writeln!(script, r#"1 24 "{}""#, rc_path(&manifest));
+    }
+    fs::write(&script_path, script).expect("write resource script");
 
-    embed_resource::compile(&rc_path, embed_resource::NONE)
+    embed_resource::compile(&script_path, embed_resource::NONE)
         .manifest_optional()
         .expect("compile Windows resources");
 }

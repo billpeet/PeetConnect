@@ -1,0 +1,41 @@
+# PeetConnect broker behind Dokploy's Traefik, as deployed on futura. Traefik terminates TLS
+# for the broker's name and splits it: /v1 goes to the directory (3341), everything else to the
+# relay (3340). See ../README.md. Plain-HTTP requests are redirected to HTTPS like every other
+# site here; clients turn off iroh's captive-portal probe, which would trip over that.
+#
+# The image is built on the server (`docker build -f bins/peet-broker/Dockerfile -t
+# peet-broker:local .` in a copy of the repository) until releases publish one.
+services:
+  peet-broker:
+    image: ${PEET_BROKER_IMAGE:-peet-broker:local}
+    container_name: peet-broker
+    restart: unless-stopped
+    environment:
+      RUST_LOG: info,iroh_relay::server::http_server=error
+    volumes:
+      - peet-broker-data:/data
+    networks: [dokploy-network]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+
+      # Directory: /v1 on the broker's name.
+      traefik.http.routers.peet-broker-api.rule: Host(`peetconnect.biap.cc`) && PathPrefix(`/v1`)
+      traefik.http.routers.peet-broker-api.entrypoints: websecure
+      traefik.http.routers.peet-broker-api.tls.certresolver: letsencrypt
+      traefik.http.routers.peet-broker-api.service: peet-broker-api
+      traefik.http.services.peet-broker-api.loadbalancer.server.port: "3341"
+
+      # Relay: everything else on the name.
+      traefik.http.routers.peet-broker-relay.rule: Host(`peetconnect.biap.cc`)
+      traefik.http.routers.peet-broker-relay.entrypoints: websecure
+      traefik.http.routers.peet-broker-relay.tls.certresolver: letsencrypt
+      traefik.http.routers.peet-broker-relay.service: peet-broker-relay
+      traefik.http.services.peet-broker-relay.loadbalancer.server.port: "3340"
+
+volumes:
+  peet-broker-data:
+
+networks:
+  dokploy-network:
+    external: true

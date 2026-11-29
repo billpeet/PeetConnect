@@ -44,6 +44,39 @@ pub fn attach_input_desktop() -> Option<DesktopGuard> {
     Some(DesktopGuard(handle))
 }
 
+/// Whether the desktop taking input is the user's own (`Default`): not the lock screen, a UAC
+/// prompt, or a session nobody is signed in to. An ordinary user cannot open the secure
+/// desktop at all, which reads as locked too.
+pub fn unlocked() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::StationsAndDesktops::{GetUserObjectInformationW, UOI_NAME};
+    // SAFETY: OpenInputDesktop returns an owned handle or an error.
+    let Ok(desktop) =
+        (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) })
+    else {
+        return false;
+    };
+    let mut name = [0u16; 64];
+    let mut needed = 0u32;
+    // SAFETY: `name` is a writable buffer of the size given; the handle is valid until closed
+    // below.
+    let read = unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            u32::try_from(std::mem::size_of_val(&name)).unwrap_or(0),
+            Some(&raw mut needed),
+        )
+    };
+    // SAFETY: closing the handle opened above.
+    unsafe {
+        let _ = CloseDesktop(desktop);
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    read.is_ok() && String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default")
+}
+
 /// Keeps a thread's input desktop handle alive and closes it on drop.
 #[derive(Debug)]
 pub struct DesktopGuard(HDESK);

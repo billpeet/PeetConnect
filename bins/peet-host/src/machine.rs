@@ -5,6 +5,8 @@
 //!
 //! - `host.toml`: the service's configuration. SYSTEM and Administrators only, since it may
 //!   hold the PIN.
+//! - `host.key`: the host's device key. SYSTEM and Administrators only. `host.pub`, its public
+//!   half, keeps the folder's rules so users can read it.
 //! - `logs\service.log`, `logs\host.log`: the service and the worker. Users may read them.
 //!
 //! Any user may create folders under `%ProgramData%`, so the folder could already exist, owned
@@ -37,13 +39,19 @@ const CONFIG_SDDL: &str = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)";
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 pub fn dir() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
-        .join("PeetConnect")
+    peet_transport::identity::machine_dir()
 }
 
 pub fn config_path() -> PathBuf {
     dir().join("host.toml")
+}
+
+pub fn key_path() -> PathBuf {
+    dir().join("host.key")
+}
+
+pub fn paired_path() -> PathBuf {
+    dir().join("paired.toml")
 }
 
 pub fn log_dir() -> PathBuf {
@@ -81,14 +89,15 @@ pub fn secure() -> Result<()> {
         return Err(windows::core::Error::from(result.to_hresult()))
             .with_context(|| format!("securing {} (needs an elevated prompt)", dir.display()));
     }
-    let config = config_path();
-    if config.exists() {
-        secure_config(&config)?;
+    for secret in [config_path(), key_path(), paired_path()] {
+        if secret.exists() {
+            secure_config(&secret)?;
+        }
     }
     Ok(())
 }
 
-/// Restricts a configuration file to SYSTEM and Administrators.
+/// Restricts a configuration or key file to SYSTEM and Administrators.
 pub fn secure_config(path: &Path) -> Result<()> {
     set_security(path, CONFIG_SDDL)
 }

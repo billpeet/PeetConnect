@@ -1,0 +1,28 @@
+[package]
+name = "peet-iroh-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "M9 spike: iroh hole punching and relay throughput between two PeetConnect machines. Throwaway."
+
+# Standalone: keeps iroh out of the main workspace and its lock file until the spike decides.
+[workspace]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+iroh = { version = "1.5", features = ["unstable-net-report"] }
+n0-future = "*"
+postcard = { version = "1.1", features = ["use-std"] }
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+n0-watcher = "*"
+igd-next = { version = "0.18", features = ["aio_tokio"] }
+
+# Same as the main workspace, so the size comparison is fair.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

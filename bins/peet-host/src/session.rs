@@ -1,4 +1,11 @@
 //! One viewer connection: handshake, then the control loop.
+//!
+//! The handshake decides who the viewer is ([`crate::auth`]). A device the host does not know,
+//! arriving off the tailnet, may pair: the host answers `AuthRequired` with the methods on
+//! offer, and the viewer proves the password (SPAKE2, [`peet_transport::password`]) or asks
+//! someone at the host to accept ([`crate::control::ControlHub::ask`]). Over Tailscale, a viewer
+//! the allow-list admits is paired as it connects, so it can reach the host off the tailnet
+//! later without asking.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,22 +15,26 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use peet_capture::windows::{describe_window, enumerate_monitors, enumerate_windows, Backend};
 use peet_capture::{MonitorDesc, WindowDesc};
+use peet_control::{AccessAnswer, PairedBy};
 use peet_proto::{
-    Capabilities, ClientHello, Codec, ControlMessage, Feature, InputEvent, RejectReason,
-    ScreenshotResult, ServerHello, SessionId, SourceId, StreamKind, WindowChange, PROTOCOL_VERSION,
+    AuthMethod, Capabilities, ClientAuth, ClientHello, Codec, ControlMessage, Feature, InputEvent,
+    RejectReason, ScreenshotResult, ServerHello, SessionId, SourceId, StreamKind, WindowChange,
+    PROTOCOL_VERSION,
 };
-use peet_transport::{quinn, FramedRecv, FramedSend, TransportError};
+use peet_transport::{Connection, FramedRecv, FramedSend, PublicKey, TransportError};
 use tokio::sync::mpsc;
 
-use crate::auth::Authoriser;
+use crate::auth::{Authoriser, Denied, Identity};
 use crate::config::HostConfig;
-use crate::control::ControlHub;
+use crate::control::{Ask, ControlHub, ACCESS_TIMEOUT_SECS};
 use crate::stream::{Source, StreamParams, VideoStream};
 
 /// Shared across sessions.
 #[derive(Debug)]
 pub struct HostState {
     pub config: HostConfig,
+    /// This host's device key, presented to every viewer in its certificate.
+    pub host_key: peet_transport::PublicKey,
     pub auth: Authoriser,
     pub next_session: AtomicU64,
     pub hub: ControlHub,
@@ -31,18 +42,24 @@ pub struct HostState {
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub async fn run(state: Arc<HostState>, connection: quinn::Connection) {
-    let remote = connection.remote_address();
+pub async fn run(state: Arc<HostState>, connection: Connection) {
+    let remote = connection.path();
     match handshake(&state, &connection).await {
         Ok(Some((session_id, send, recv, identity, monitors))) => {
-            tracing::info!(%remote, session = session_id.0, who = %identity, "session started");
+            let device_key = connection.peer_key();
+            tracing::info!(
+                %remote, session = session_id.0, who = %identity,
+                device = %device_key.map_or_else(|| "none".to_string(), |k| k.fingerprint()),
+                "session started"
+            );
             let started = Instant::now();
             let kick = state.hub.register(peet_control::SessionInfo {
                 id: session_id.0,
-                node: identity.node.clone(),
-                user: identity.user.clone(),
+                node: identity.node(),
+                user: identity.user(),
                 remote: remote.to_string(),
                 started_unix_ms: crate::control::now_unix_ms(),
+                device_key: device_key.map(|k| k.to_string()),
             });
             let reason =
                 match control_loop(&state, &connection, session_id, send, recv, monitors, &kick)
@@ -57,7 +74,7 @@ pub async fn run(state: Arc<HostState>, connection: quinn::Connection) {
         Ok(None) => {}
         Err(err) => tracing::warn!(%remote, %err, "handshake failed"),
     }
-    connection.close(0u32.into(), b"session ended");
+    connection.close(0, b"session ended");
 }
 
 type Handshake = (
@@ -69,8 +86,8 @@ type Handshake = (
 );
 
 /// Authorises the peer and exchanges hellos. `Ok(None)` means we rejected them politely.
-async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<Option<Handshake>> {
-    let remote = connection.remote_address();
+async fn handshake(state: &HostState, connection: &Connection) -> Result<Option<Handshake>> {
+    let remote = connection.path();
     let (kind, mut send, mut recv) =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, peet_transport::accept_bi(connection))
             .await
@@ -84,18 +101,9 @@ async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<
         .context("no hello within the handshake timeout")??
         .context("peer closed the control stream before hello")?;
 
-    let identity = match state.auth.authorise(remote).await {
-        Ok(identity) => identity,
-        Err(denied) => {
-            tracing::warn!(%remote, client = %hello.client_name, %denied, "rejected");
-            state
-                .hub
-                .rejected(remote.ip().to_string(), &format!("not allowed: {denied}"));
-            return reject(&mut send, connection, RejectReason::NotAuthorised).await;
-        }
-    };
+    let authorised = state.auth.authorise(connection).await;
     if hello.protocol_version != PROTOCOL_VERSION {
-        tracing::warn!(%remote, who = %identity, version = hello.protocol_version, "protocol mismatch");
+        tracing::warn!(%remote, client = %hello.client_name, version = hello.protocol_version, "protocol mismatch");
         return reject(
             &mut send,
             connection,
@@ -104,12 +112,31 @@ async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<
         .await;
     }
     if state.hub.paused() {
-        tracing::info!(%remote, who = %identity, "rejected: connections are paused");
-        state
-            .hub
-            .rejected(identity.to_string(), "new connections are paused");
+        let who = authorised
+            .as_ref()
+            .map_or_else(|_| peer_label(connection), ToString::to_string);
+        tracing::info!(%remote, %who, "rejected: connections are paused");
+        state.hub.rejected(who, "new connections are paused");
         return reject(&mut send, connection, RejectReason::Paused).await;
     }
+    let identity = match authorised {
+        Ok(identity) => identity,
+        // Off the tailnet, an unknown device may pair.
+        Err(Denied::UnknownDevice(key)) if matches!(connection, Connection::Iroh(_)) => {
+            match pair(state, connection, &mut send, &mut recv, &hello, key).await? {
+                Paired::Admitted(identity) => identity,
+                Paired::Rejected(reason) => return reject(&mut send, connection, reason).await,
+                Paired::Gone => return Ok(None),
+            }
+        }
+        Err(denied) => {
+            tracing::warn!(%remote, client = %hello.client_name, %denied, "rejected");
+            state
+                .hub
+                .rejected(peer_label(connection), &format!("not allowed: {denied}"));
+            return reject(&mut send, connection, RejectReason::NotAuthorised).await;
+        }
+    };
     if let Some(pin) = &state.config.pin {
         match &hello.pin {
             None => return reject(&mut send, connection, RejectReason::PinRequired).await,
@@ -124,6 +151,7 @@ async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<
     if !hello.capabilities.codecs.contains(&Codec::H264) {
         return reject(&mut send, connection, RejectReason::NoCommonCodec).await;
     }
+    pair_over_tailscale(state, connection, &identity);
 
     let monitors = enumerate_monitors().context("enumerating monitors")?;
     let session_id = SessionId(state.next_session.fetch_add(1, Ordering::Relaxed) + 1);
@@ -144,21 +172,230 @@ async fn handshake(state: &HostState, connection: &quinn::Connection) -> Result<
             },
         },
         monitors: monitors.iter().map(MonitorDesc::to_proto).collect(),
+        broker_id: state.hub.host_id().map(|id| id.0),
     })
     .await?;
     Ok(Some((session_id, send, recv, identity, monitors)))
 }
 
+/// How pairing an unknown device ended.
+enum Paired {
+    Admitted(Identity),
+    Rejected(RejectReason),
+    /// The viewer hung up (it had no password, say).
+    Gone,
+}
+
+/// Offers an unknown device off the tailnet the ways in that are open, and runs the one it
+/// picks.
+async fn pair(
+    state: &HostState,
+    connection: &Connection,
+    send: &mut FramedSend,
+    recv: &mut FramedRecv,
+    hello: &ClientHello,
+    key: PublicKey,
+) -> Result<Paired> {
+    let who = format!("{} (device {})", hello.client_name, key.fingerprint());
+    let Some(broker) = state.config.broker.as_ref() else {
+        return Ok(Paired::Rejected(RejectReason::NotAuthorised));
+    };
+    if state.auth.failures.recently_denied(&key) {
+        tracing::info!(%who, "rejected: turned away at the prompt a short while ago");
+        return Ok(Paired::Rejected(RejectReason::Denied));
+    }
+    let can_accept = broker.accept_prompt
+        && state.hub.can_ask()
+        && crate::desktop::unlocked()
+        && state.auth.failures.prompt_allowed();
+    let mut methods = Vec::new();
+    if broker.password.is_some() {
+        methods.push(AuthMethod::Password);
+    }
+    if can_accept {
+        methods.push(AuthMethod::Accept);
+    }
+    if methods.is_empty() {
+        let (reason, why) = if broker.accept_prompt {
+            (
+                RejectReason::NoOneToAccept,
+                "not paired, and nobody is at this computer to accept",
+            )
+        } else {
+            (RejectReason::NotAuthorised, "not paired")
+        };
+        tracing::info!(%who, "rejected: {why}");
+        state.hub.rejected(who, why);
+        return Ok(Paired::Rejected(reason));
+    }
+    send.send(&ServerHello::AuthRequired {
+        host_name: state.config.name.clone(),
+        methods: methods.clone(),
+        password: broker.password.as_ref().map(|v| v.params().clone()),
+    })
+    .await?;
+    let Some(answer) = recv_auth(recv).await? else {
+        tracing::info!(%who, "unpaired device left without trying to pair");
+        return Ok(Paired::Gone);
+    };
+    match answer {
+        ClientAuth::Password { message } => {
+            let Some(verifier) = broker.password.as_ref() else {
+                return Ok(Paired::Rejected(RejectReason::NotAuthorised));
+            };
+            if state.auth.failures.password_locked(&key) {
+                tracing::warn!(%who, "rejected: password attempts locked out");
+                state
+                    .hub
+                    .rejected(who, "password attempts locked out for now");
+                return Ok(Paired::Rejected(RejectReason::PasswordLockedOut));
+            }
+            let (exchange, reply) = verifier.start(&key, &state.host_key);
+            send.send(&ServerHello::Spake { message: reply }).await?;
+            let binding = connection.channel_binding()?;
+            let confirmation = exchange.finish(&message, &binding);
+            let Some(ClientAuth::Confirm { mac }) = recv_auth(recv).await? else {
+                return Ok(Paired::Gone);
+            };
+            let confirmation = match confirmation {
+                Ok(c) if c.check(&mac) => c,
+                _ => {
+                    let count = state.auth.failures.wrong_password(&key);
+                    tracing::warn!(%who, count, "wrong password");
+                    state.hub.rejected(
+                        who,
+                        &format!(
+                            "wrong password ({count} of {} before a lockout)",
+                            crate::auth::PER_DEVICE
+                        ),
+                    );
+                    return Ok(Paired::Rejected(RejectReason::PasswordIncorrect));
+                }
+            };
+            send.send(&ServerHello::SpakeConfirm {
+                mac: confirmation.mac(),
+            })
+            .await?;
+            if state
+                .auth
+                .paired
+                .add(&key, &hello.client_name, PairedBy::Password)
+            {
+                state.hub.status_changed();
+            }
+            Ok(Paired::Admitted(Identity::Device {
+                key,
+                label: hello.client_name.clone(),
+            }))
+        }
+        ClientAuth::RequestAccept if methods.contains(&AuthMethod::Accept) => {
+            accept_prompt(state, connection, hello, key, who).await
+        }
+        ClientAuth::RequestAccept => Ok(Paired::Rejected(RejectReason::NoOneToAccept)),
+        ClientAuth::Confirm { .. } => {
+            anyhow::bail!("key confirmation before a password exchange")
+        }
+    }
+}
+
+/// Puts the question to the person at the host and waits for the answer.
+async fn accept_prompt(
+    state: &HostState,
+    connection: &Connection,
+    hello: &ClientHello,
+    key: PublicKey,
+    who: String,
+) -> Result<Paired> {
+    let (id, answer) = match state
+        .hub
+        .ask(&hello.client_name, &key, &connection.path().to_string())
+    {
+        Ask::Asked(id, answer) => (id, answer),
+        Ask::Busy => return Ok(Paired::Rejected(RejectReason::Busy)),
+        Ask::NoOne => return Ok(Paired::Rejected(RejectReason::NoOneToAccept)),
+    };
+    tracing::info!(%who, request = id, "asking the person at the host");
+    let timeout = Duration::from_secs(u64::from(ACCESS_TIMEOUT_SECS));
+    let answer = tokio::select! {
+        answer = tokio::time::timeout(timeout, answer) => answer,
+        _ = connection.closed() => {
+            tracing::info!(%who, request = id, "viewer gave up waiting");
+            state.hub.end_request(id);
+            state.auth.failures.prompt_unanswered();
+            return Ok(Paired::Gone);
+        }
+    };
+    // Otherwise it timed out, or the request was withdrawn.
+    let Ok(Ok(answer)) = answer else {
+        state.hub.end_request(id);
+        state.auth.failures.prompt_unanswered();
+        tracing::info!(%who, request = id, "nobody answered");
+        state.hub.rejected(who, "nobody answered the prompt");
+        return Ok(Paired::Rejected(RejectReason::NoAnswer));
+    };
+    let identity = Identity::Device {
+        key,
+        label: hello.client_name.clone(),
+    };
+    match answer {
+        AccessAnswer::Deny => {
+            state.auth.failures.denied(&key);
+            state.auth.failures.prompt_unanswered();
+            tracing::info!(%who, "turned away at the host");
+            Ok(Paired::Rejected(RejectReason::Denied))
+        }
+        AccessAnswer::Accept => Ok(Paired::Admitted(identity)),
+        AccessAnswer::AlwaysAllow => {
+            if state
+                .auth
+                .paired
+                .add(&key, &hello.client_name, PairedBy::Accept)
+            {
+                state.hub.status_changed();
+            }
+            Ok(Paired::Admitted(identity))
+        }
+    }
+}
+
+/// The viewer's next authentication message, or `None` if it hung up.
+async fn recv_auth(recv: &mut FramedRecv) -> Result<Option<ClientAuth>> {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, recv.recv::<ClientAuth>()).await {
+        Ok(Ok(message)) => Ok(message),
+        Ok(Err(TransportError::Connection(_))) => Ok(None),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => anyhow::bail!("no answer to AuthRequired within the handshake timeout"),
+    }
+}
+
+/// A viewer the tailnet admitted pairs as it connects, while the host takes connections off
+/// the tailnet, so it can come back that way without asking.
+fn pair_over_tailscale(state: &HostState, connection: &Connection, identity: &Identity) {
+    if state.config.broker.is_none() || !matches!(identity, Identity::Tailscale { .. }) {
+        return;
+    }
+    let Some(key) = connection.peer_key() else {
+        return;
+    };
+    if state
+        .auth
+        .paired
+        .add(&key, &identity.to_string(), PairedBy::Tailscale)
+    {
+        state.hub.status_changed();
+    }
+}
+
 async fn reject(
     send: &mut FramedSend,
-    connection: &quinn::Connection,
+    connection: &Connection,
     reason: RejectReason,
 ) -> Result<Option<Handshake>> {
     let _ = send.send(&ServerHello::Rejected { reason }).await;
     let _ = send.finish();
     // Give the frame a moment to leave before closing the connection.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    connection.close(1u32.into(), format!("{reason:?}").as_bytes());
+    connection.close(1, format!("{reason:?}").as_bytes());
     Ok(None)
 }
 
@@ -171,7 +408,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn control_loop(
     state: &HostState,
-    connection: &quinn::Connection,
+    connection: &Connection,
     session_id: SessionId,
     mut send: FramedSend,
     mut recv: FramedRecv,
@@ -369,7 +606,7 @@ async fn control_loop(
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 return Ok("disconnected at the host");
             }
-            () = connection.closed_signal() => {
+            _ = connection.closed() => {
                 anyhow::bail!("connection closed");
             }
         }
@@ -424,11 +661,7 @@ fn clipboard_watcher(
 /// interactive desktop via `SendInput`. Injection runs on a dedicated blocking thread so a slow
 /// FFI call never stalls the async runtime, and so every event for a stream keeps the same
 /// desktop attachment.
-async fn accept_input_streams(
-    connection: quinn::Connection,
-    session_id: SessionId,
-    follow_desktop: bool,
-) {
+async fn accept_input_streams(connection: Connection, session_id: SessionId, follow_desktop: bool) {
     loop {
         match peet_transport::accept_uni(&connection).await {
             Ok((StreamKind::Input, recv)) => {
@@ -499,13 +732,14 @@ pub fn parse_backend(name: &str) -> Backend {
     }
 }
 
-/// `quinn::Connection::closed` as a unit future for `select!`.
-trait ClosedSignal {
-    fn closed_signal(&self) -> impl std::future::Future<Output = ()>;
-}
-
-impl ClosedSignal for quinn::Connection {
-    async fn closed_signal(&self) {
-        let _ = self.closed().await;
+/// Who a connection came from, for the tray's notices: the tailnet address, or the device key's
+/// fingerprint off the tailnet.
+fn peer_label(connection: &Connection) -> String {
+    match connection {
+        Connection::Quinn(c) => c.remote_address().ip().to_string(),
+        Connection::Iroh(_) => connection.peer_key().map_or_else(
+            || "unknown device".into(),
+            |k| format!("device {}", k.fingerprint()),
+        ),
     }
 }

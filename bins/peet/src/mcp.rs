@@ -75,6 +75,10 @@ pub async fn serve() -> Result<()> {
         };
         write_message(&mut stdout, &reply).await?;
     }
+    // Abort the sessions' tasks and give the runtime a moment to drop them, so their broker
+    // endpoints start closing before `main` waits for that (`peet_core::finish_closing`).
+    drop(sessions);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     Ok(())
 }
 
@@ -147,7 +151,7 @@ fn text_content(text: &str) -> Value {
 
 /// Common `host` and `pin` fields shared by most tools.
 fn host_prop() -> Value {
-    json!({ "type": "string", "description": "Host name, MagicDNS name or IP, optional :port" })
+    json!({ "type": "string", "description": "The host: a tailnet name or IP (optional :port), a nine-digit broker ID such as \"535 615 184\", or a 64-hex-digit device key" })
 }
 
 fn tool_list() -> Vec<Value> {
@@ -606,16 +610,16 @@ struct HostSlot {
 
 impl HostSlot {
     async fn connect(&self) -> Result<Live, peet_core::ConnectError> {
-        let addr = peet_core::resolve(&self.host).await?;
-        let opts = peet_core::ConnectOptions {
+        let target = peet_core::resolve(&self.host).await?;
+        let opts = crate::with_flags(peet_core::ConnectOptions {
             client_name: format!(
                 "peet MCP on {}",
                 gethostname::gethostname().to_string_lossy()
             ),
             pin: self.pin.clone(),
             ..peet_core::ConnectOptions::default()
-        };
-        let session = peet_core::connect(addr, opts).await?;
+        });
+        let session = peet_core::connect(&target, opts).await?;
         let (info, control, mut events, guard) = session.split();
         let alive = Arc::new(AtomicBool::new(true));
         let flag = alive.clone();

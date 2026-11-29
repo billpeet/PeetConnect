@@ -1,6 +1,6 @@
 //! Local control API of a running `peet-host`.
 //!
-//! The host serves it on the named pipe [`PIPE_NAME`]; local tools (the tray today, the CLI
+//! The host serves it on the named pipe [`pipe_name`]; local tools (the tray today, the CLI
 //! later) connect to watch status and issue commands. Framing is one JSON object per line in
 //! each direction, so a session can be inspected by hand.
 //!
@@ -9,15 +9,32 @@
 //! person about (someone connected, left, or was turned away). The client sends [`Request`]s
 //! at any time; the host answers with the updated status, not with a reply per request.
 //!
+//! A client that can put a question to the person at the screen (the tray) sends
+//! [`Request::AnswerAccessRequests`]. Only such clients get [`Notice::AccessRequest`]: an
+//! unpaired device asking to connect. They answer with [`Request::AnswerAccess`].
+//!
 //! The pipe accepts no remote clients, and its security descriptor admits SYSTEM,
 //! administrators, the host process's owner and interactive users. The last one matters when
 //! the host runs as the service worker under SYSTEM and the tray runs as the signed-in user.
 
+pub use peet_broker_api::HostId;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Name of the host's control pipe. One host serves a machine, so the name is fixed.
 pub const PIPE_NAME: &str = r"\\.\pipe\peetconnect-host";
+
+/// Overrides [`PIPE_NAME`] (the part after `\\.\pipe\`) for host and tray alike, so a
+/// development host and tray can run beside an installed pair.
+pub const PIPE_NAME_ENV: &str = "PEETCONNECT_CONTROL_PIPE";
+
+/// The pipe this process serves or connects to: [`PIPE_NAME`], unless [`PIPE_NAME_ENV`] is set.
+pub fn pipe_name() -> String {
+    match std::env::var(PIPE_NAME_ENV) {
+        Ok(name) if !name.trim().is_empty() => format!(r"\\.\pipe\{}", name.trim()),
+        _ => PIPE_NAME.to_string(),
+    }
+}
 
 /// Client to host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,11 +46,30 @@ pub enum Request {
     SetPaused { paused: bool },
     /// Stop the host. Honoured in console mode only: the service would restart its worker.
     Shutdown,
+    /// This client can ask the person at the screen whether to let a device in: send it
+    /// [`Notice::AccessRequest`]s. Without one such client the host does not offer the prompt.
+    AnswerAccessRequests,
+    /// The answer to [`Notice::AccessRequest`] `id`.
+    AnswerAccess { id: u64, answer: AccessAnswer },
+    /// Forget a paired device (64 hex digits). Its sessions end.
+    Unpair { key: String },
+}
+
+/// What the person at the host decided about a device asking to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessAnswer {
+    /// Admit this session only.
+    Accept,
+    /// Admit it and pair the device, so it gets in without asking next time.
+    AlwaysAllow,
+    Deny,
 }
 
 /// Host to client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // short-lived messages; boxing the status buys nothing
 pub enum HostMessage {
     Status(HostStatus),
     Notice(Notice),
@@ -41,6 +77,7 @@ pub enum HostMessage {
 
 /// Everything a status display needs, sent whole on every change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent facts about the host
 pub struct HostStatus {
     /// Name shown to viewers.
     pub name: String,
@@ -60,7 +97,156 @@ pub struct HostStatus {
     /// output goes wherever its parent sent it.
     #[serde(default)]
     pub log_path: Option<String>,
+    /// The host's device key (64 hex digits), its identity off the tailnet.
+    #[serde(default)]
+    pub host_key: Option<String>,
+    /// Connections off the tailnet, when host.toml has a `[broker]` table.
+    #[serde(default)]
+    pub broker: Option<BrokerStatus>,
+    /// Devices that get in off the tailnet without asking (`paired.toml`).
+    #[serde(default)]
+    pub paired: Vec<PairedDevice>,
+    /// An unpaired device can pair with the host's password.
+    #[serde(default)]
+    pub password_set: bool,
+    /// An unpaired device can ask, and someone at the host can accept.
+    #[serde(default)]
+    pub accept_prompt: bool,
     pub sessions: Vec<SessionInfo>,
+}
+
+/// A device the host lets in without asking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDevice {
+    /// The device key, 64 hex digits.
+    pub key: String,
+    /// Who it is, as well as the host could tell when it paired.
+    pub label: String,
+    pub paired_by: PairedBy,
+    /// When it paired, seconds since the Unix epoch.
+    pub paired_unix: u64,
+}
+
+impl PairedDevice {
+    /// `alice@example.com on laptop (b448 66f9 e59f)`.
+    pub fn describe(&self) -> String {
+        let fingerprint: String = self.key.chars().take(12).collect();
+        let grouped = fingerprint
+            .as_bytes()
+            .chunks(4)
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("{} ({grouped})", self.label)
+    }
+}
+
+/// How a device came to be paired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairedBy {
+    /// It connected over Tailscale and passed the allow-list.
+    Tailscale,
+    /// It knew the host's password.
+    Password,
+    /// Someone at the host chose Always allow.
+    Accept,
+}
+
+impl std::fmt::Display for PairedBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tailscale => "over Tailscale",
+            Self::Password => "with the password",
+            Self::Accept => "accepted at this computer",
+        })
+    }
+}
+
+/// The host's iroh endpoint and its standing with the broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerStatus {
+    /// The broker's URL. `None`: direct connections only, no directory and no relay.
+    pub url: Option<String>,
+    /// The endpoint's UDP address, absent when it could not bind.
+    pub listen: Option<String>,
+    /// Why the endpoint could not bind.
+    pub listen_error: Option<String>,
+    pub registration: Registration,
+    /// The ID viewers reach this host by, once registered.
+    pub host_id: Option<HostId>,
+    pub relay: RelayLink,
+    /// The address the router forwards to the endpoint (UPnP), when mapped.
+    pub mapped: Option<String>,
+}
+
+/// Registration with the broker's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Registration {
+    /// No broker URL.
+    Disabled,
+    Registering,
+    Registered,
+    /// The broker does not know this host and host.toml has no enrolment token.
+    NeedsToken,
+    /// The broker said no (a bad or revoked token, a key registered as a viewer).
+    Refused {
+        message: String,
+    },
+    /// No answer from the broker; the host keeps trying.
+    Unreachable {
+        error: String,
+    },
+}
+
+/// The iroh endpoint's connection to the broker's relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RelayLink {
+    Disabled,
+    Connecting,
+    Connected,
+    Refused { reason: String },
+    Failed { error: String },
+}
+
+impl BrokerStatus {
+    /// One line for a menu or a status display.
+    pub fn summary(&self) -> String {
+        if let Some(err) = &self.listen_error {
+            return format!("Off the tailnet: not listening ({err})");
+        }
+        let mapped = if self.mapped.is_some() {
+            ", router port mapped"
+        } else {
+            ""
+        };
+        match &self.registration {
+            Registration::Disabled => {
+                let port = self
+                    .listen
+                    .as_deref()
+                    .and_then(|l| l.rsplit(':').next())
+                    .unwrap_or("?");
+                format!("Off the tailnet: direct connections on port {port}{mapped}")
+            }
+            Registration::Registering => "Broker: registering…".to_string(),
+            Registration::NeedsToken => {
+                "Broker: needs an enrolment token in the configuration".to_string()
+            }
+            Registration::Refused { message } => format!("Broker refused this host: {message}"),
+            Registration::Unreachable { error } => format!("Broker unreachable: {error}"),
+            Registration::Registered => match &self.relay {
+                RelayLink::Connected | RelayLink::Disabled => format!("Broker: online{mapped}"),
+                RelayLink::Connecting => "Broker: registered, joining the relay…".to_string(),
+                RelayLink::Refused { .. } => {
+                    "Broker: registered, waiting for the relay to admit this host".to_string()
+                }
+                RelayLink::Failed { error } => format!("Broker: relay unreachable ({error})"),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +270,9 @@ pub struct SessionInfo {
     pub remote: String,
     /// Wall-clock start, milliseconds since the Unix epoch.
     pub started_unix_ms: u64,
+    /// The viewer's device key (64 hex digits), absent for a viewer built before device keys.
+    #[serde(default)]
+    pub device_key: Option<String>,
 }
 
 impl SessionInfo {
@@ -112,6 +301,25 @@ pub enum Notice {
         /// Who tried, as well as the host could tell.
         who: String,
         reason: String,
+    },
+    /// An unpaired device asks to connect. Sent only to clients that sent
+    /// [`Request::AnswerAccessRequests`]; answer with [`Request::AnswerAccess`] within
+    /// `timeout_secs`, after which the host turns the device away.
+    AccessRequest {
+        id: u64,
+        /// The name the viewer gave (its computer name).
+        name: String,
+        /// The device key, 64 hex digits.
+        key: String,
+        /// The key's short fingerprint, `b448 66f9 e59f`.
+        fingerprint: String,
+        /// How it is connected: `direct 203.0.113.5:51000` or `relayed`.
+        path: String,
+        timeout_secs: u32,
+    },
+    /// Access request `id` is over (answered elsewhere, timed out, or the viewer gave up).
+    AccessRequestEnded {
+        id: u64,
     },
 }
 
@@ -164,7 +372,7 @@ mod pipe {
     };
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
-    use super::PIPE_NAME;
+    use super::pipe_name;
 
     /// Protected DACL: full control for SYSTEM, administrators and the creating owner; read and
     /// write (but not creating pipe instances) for interactive users.
@@ -206,7 +414,7 @@ mod pipe {
             ServerOptions::new()
                 .first_pipe_instance(first)
                 .reject_remote_clients(true)
-                .create_with_security_attributes_raw(PIPE_NAME, (&raw mut attributes).cast())
+                .create_with_security_attributes_raw(pipe_name(), (&raw mut attributes).cast())
         }
     }
 
@@ -248,7 +456,7 @@ mod pipe {
     /// Connects to a running host. `NotFound` means no host is running.
     pub async fn connect() -> io::Result<NamedPipeClient> {
         loop {
-            match ClientOptions::new().open(PIPE_NAME) {
+            match ClientOptions::new().open(pipe_name()) {
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => {
                     // Every instance is mid-handshake; the host creates another right away.
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -276,12 +484,33 @@ mod tests {
             pin_required: false,
             config_path: None,
             log_path: None,
+            host_key: Some("ab".repeat(32)),
+            paired: vec![PairedDevice {
+                key: "cd".repeat(32),
+                label: "a@b.c on laptop".into(),
+                paired_by: PairedBy::Tailscale,
+                paired_unix: 1_764_300_000,
+            }],
+            password_set: true,
+            accept_prompt: true,
+            broker: Some(BrokerStatus {
+                url: Some("https://broker.example.net".into()),
+                listen: Some("192.168.1.2:7736".into()),
+                listen_error: None,
+                registration: Registration::Refused {
+                    message: "no".into(),
+                },
+                host_id: Some(HostId(535_615_184)),
+                relay: RelayLink::Connecting,
+                mapped: None,
+            }),
             sessions: vec![SessionInfo {
                 id: 1,
                 node: "laptop".into(),
                 user: Some("a@b.c".into()),
                 remote: "100.64.0.2:5000".into(),
                 started_unix_ms: 0,
+                device_key: None,
             }],
         });
         let mut buf = Vec::new();
@@ -305,6 +534,69 @@ mod tests {
     }
 
     #[test]
+    fn older_hosts_have_no_broker() {
+        let text = r#"{"type":"status","name":"pc","version":"0.4.3","pid":1,"mode":"console",
+            "listen":"0.0.0.0:7735","paused":false,"admits_anyone":true,"pin_required":false,
+            "config_path":null,"sessions":[]}"#;
+        let HostMessage::Status(status) = serde_json::from_str(text).unwrap() else {
+            panic!("not a status");
+        };
+        assert_eq!(status.broker, None);
+        assert!(status.paired.is_empty() && !status.password_set && !status.accept_prompt);
+    }
+
+    #[test]
+    fn access_messages() {
+        let answer = Request::AnswerAccess {
+            id: 3,
+            answer: AccessAnswer::AlwaysAllow,
+        };
+        let text = serde_json::to_string(&answer).unwrap();
+        assert_eq!(
+            text,
+            r#"{"type":"answer_access","id":3,"answer":"always_allow"}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), answer);
+        let device = PairedDevice {
+            key: "b44866f9e59ff21c6544ec10499325e6a368f2e87bb74d4ae3d273ce12197875".into(),
+            label: "office-pc".into(),
+            paired_by: PairedBy::Password,
+            paired_unix: 0,
+        };
+        assert_eq!(device.describe(), "office-pc (b448 66f9 e59f)");
+    }
+
+    #[test]
+    fn broker_summaries() {
+        let mut b = BrokerStatus {
+            url: Some("https://broker.example.net".into()),
+            listen: Some("192.168.1.2:7736".into()),
+            listen_error: None,
+            registration: Registration::Registered,
+            host_id: Some(HostId(535_615_184)),
+            relay: RelayLink::Connected,
+            mapped: Some("121.200.13.130:7736".into()),
+        };
+        assert_eq!(b.summary(), "Broker: online, router port mapped");
+        b.relay = RelayLink::Connecting;
+        assert_eq!(b.summary(), "Broker: registered, joining the relay…");
+        b.registration = Registration::NeedsToken;
+        assert_eq!(
+            b.summary(),
+            "Broker: needs an enrolment token in the configuration"
+        );
+        b.url = None;
+        b.registration = Registration::Disabled;
+        b.mapped = None;
+        assert_eq!(
+            b.summary(),
+            "Off the tailnet: direct connections on port 7736"
+        );
+        b.listen_error = Some("port in use".into());
+        assert_eq!(b.summary(), "Off the tailnet: not listening (port in use)");
+    }
+
+    #[test]
     fn describes_sessions() {
         let mut s = SessionInfo {
             id: 1,
@@ -312,6 +604,7 @@ mod tests {
             user: Some("a@b.c".into()),
             remote: String::new(),
             started_unix_ms: 0,
+            device_key: None,
         };
         assert_eq!(s.describe(), "a@b.c on laptop");
         s.user = None;

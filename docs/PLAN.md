@@ -9,8 +9,8 @@ Windows host + viewer first; Linux and Android later. MIT licensed, clean room.
 |---|---|
 | Language | Rust end to end |
 | Viewer UI | GPUI (Zed's UI framework) for chrome. Video is presented by our own D3D11 swap chain on a DirectComposition visual attached beneath GPUI's window, showing through a transparent region (decided in M2; GPUI's image path and plain child HWNDs both ruled out) |
-| Transport | QUIC (quinn) over Tailscale only in v1. No relay, no NAT traversal. Relay is a later, optional component |
-| Auth | Tailscale identity via LocalAPI `whois` on the peer address, plus an allow-list (tailnet users / tags / node IDs) and optional per-host PIN. No account system of our own |
+| Transport | QUIC (quinn) over Tailscale only in v1. Off the tailnet: iroh through a self-hosted broker (M9, planned 2026-11-28) |
+| Auth | Tailscale identity via LocalAPI `whois` on the peer address, plus an allow-list (tailnet users / tags / node IDs) and optional per-host PIN. No account system of our own. Off the tailnet: paired device keys (M9) |
 | Unattended access | In v1. Host runs as a Windows service (SYSTEM) with a per-session helper for capture, input, clipboard and secure desktop |
 | Codec | H.264 hardware encode/decode via Media Foundation (NVENC/AMF/QSV through MF transforms), openh264 software fallback (BSD). Lossless PNG/zstd path for screenshots. HEVC/AV1 negotiated later |
 | Agent-friendliness | Local control API (named pipe / Unix socket, token-authed), `peet` CLI, MCP server, headless viewer that can screenshot and send input without a window |
@@ -599,8 +599,784 @@ Still open:
 - **Compatibility:** 0.2.x peers cannot talk to this build (protocol v2), so host and viewer
   ship together, as 0.3.0.
 
-**Later.** Audio, multi-viewer, relay + ICE for non-Tailscale, HEVC/AV1, Linux host (PipeWire),
-Android viewer.
+**M9 — Broker.** (planned 2026-11-28) Reach a host that isn't on the tailnet, the way AnyDesk and
+RustDesk do. The host registers with a broker and gets a short ID, and a viewer connects by that
+ID from anywhere. Tailscale stays the first choice when both ends are on it.
+
+*Decisions (2026-11-28).*
+
+| Topic | Decision |
+|---|---|
+| Transport off the tailnet | iroh 1.x (MIT/Apache, 1.0 shipped 2026-06-15). It dials by ed25519 public key, punches through NAT and falls back to an encrypted relay. It runs on noq, n0's fork of quinn, so the API is familiar but the types are not ours. MSRV goes to 1.91. Rejected: our own rendezvous and relay on quinn, which is weeks more work for a lower punch rate |
+| Broker host | `futura` (Dokploy), with router port forwards and a DNS-only name kept current by a DDNS updater. Free, but relayed sessions use home upload and the broker is down whenever the home line is. A VPS is the fallback if the home line turns out to be CGNAT |
+| Host ID | A 9-digit number the broker assigns and binds to the host's key, shown as `123 456 789` |
+| Access over the broker | Pairing over Tailscale, an unattended password, and an accept prompt in the host's tray. All three end with the viewer's device key on the host's paired list |
+
+Also rejected: embedding Tailscale (libtailscale) in the host. It would put ad-hoc machines on the
+tailnet and bring a Go runtime along.
+
+*Trust model.* The broker path has to replace three things Tailscale gave us.
+- Reachability: iroh hole punching, then the relay.
+- Encryption: iroh's QUIC TLS runs end to end between viewer and host. The relay forwards packets
+  it cannot read.
+- Identity: every host and viewer has a persistent ed25519 device key, which is its iroh endpoint
+  ID. iroh authenticates both ends by key in the handshake, so the host knows which device called
+  and the viewer knows which host answered.
+
+The broker is trusted in one place, the first lookup of an ID, where a malicious broker could
+answer with its own key. Three things limit that. A host first reached over Tailscale is pinned
+before the broker is asked anything. The viewer shows the host key's fingerprint on first contact
+by ID. And the password exchange is a PAKE, so an impostor gets one online guess and nothing it can
+replay. After first contact the favourite stores the key, and the viewer refuses a host that
+presents a different one.
+
+*Broker (`bins/peet-broker`).* One Linux process, shipped as a Docker image and deployed on Dokploy.
+- **Relay.** The `iroh-relay` server crate (1.5 as of 2026-11-19), with an `AccessControl` that
+  admits registered device keys only. It must not become an open relay.
+- **Directory.** HTTPS and JSON under `/v1`. Each request is signed with the device key over
+  method, path, body hash and timestamp. Registering needs an enrolment token from the broker's
+  config; it returns an ID (hosts) and adds the key to the relay allow-list (hosts and viewers).
+  Lookup maps an ID to a key, name and online state. Hosts heartbeat every 30 s, and "online" means
+  a heartbeat in the last 90 s. HTTPS rather than an iroh protocol because a device has to register
+  before the relay will carry its traffic, and HTTPS gets out of any network.
+- **Storage.** SQLite (`rusqlite`, bundled): devices (key, kind, ID, name, created, last seen) and
+  enrolment tokens.
+- **Ports on the home router.** None new. The broker sits behind Dokploy's Traefik at
+  `peetconnect.biap.cc` on the existing 443 forward, with TLS at Traefik (proven by the spike).
+  QAD, later, needs UDP 7842 forwarded and its own certificate.
+- **Home LAN.** NAT loopback is off on the home router, and AdGuard already answers `*.biap.cc`
+  with futura for LAN and tailnet clients. The clients must resolve through the OS (see the
+  spike's DNS finding).
+
+*Host.*
+- A `[broker]` table in host.toml:
+  ```toml
+  [broker]
+  url = "https://broker.example.net"
+  token = "..."            # enrolment token
+  accept_prompt = true     # allow the tray's accept dialog
+  password = "argon2id$..." # written by `peet-host --set-password`, not by hand
+  ```
+- The host key lives in `host.key` (see item 2 for where), SYSTEM and Administrators only for
+  the service. The service worker respawns on a session change, reads the same key and
+  re-registers within a second or two.
+- A second listener, the iroh endpoint (ALPN `peetconnect`; see item 3). The broker is its only relay; n0's
+  discovery and relays are off (`presets::Minimal` plus our `RelayMap`). Both listeners hand
+  connections to the same `session::run`.
+- The tray shows the ID, the broker state (registered, offline, not configured), the paired
+  devices with a remove button, and the accept dialog.
+
+*Authorisation.* `Identity` records how the peer arrived: `Tailscale { node, user, tags }` or
+`Device { key, label }`. Tailscale connections are checked exactly as today. A broker connection
+goes through these steps:
+1. If the key is on the paired list, it is accepted.
+2. Otherwise the host answers `AuthRequired { methods }`. The methods are password and/or accept,
+   depending on config and on whether a tray is connected and the session is unlocked.
+3. Password: SPAKE2 (RustCrypto `spake2`, MIT/Apache) over the argon2id-derived secret, bound to
+   the connection through TLS keying-material export. Five failures per key in 10 minutes lock
+   that key out, and the tray gets a notice for each failure. Success pairs the key.
+4. Accept: the host pushes `Notice::AccessRequest { id, name, fingerprint }` down the control
+   pipe. The tray offers Accept, Always allow or Deny and replies with `AnswerAccess`. The
+   handshake waits up to 60 s while the viewer shows "Waiting for someone at {host} to accept".
+   Always allow pairs the key; Accept admits this one session.
+5. The PIN, when set, still applies on both paths.
+
+Pairing over Tailscale: the quinn path starts carrying device keys too. The host's server
+certificate and a new client certificate from the viewer both hold the device keys, and
+`TrustAny` becomes "trust any, but learn the key". When a viewer passes the Tailscale allow-list,
+the host records its key, labelled with the tailnet user and node, and `ServerHello` carries the
+host's broker ID. After one Tailscale session the viewer's favourite holds the host's ID and
+pinned key, so it works off the tailnet with no setup. The host writes paired devices to
+`paired.toml`; host.toml stays hand-edited.
+
+*Protocol v3.* `ServerHello::Accepted` gains `broker_id: Option<u32>`. New `ServerHello::AuthRequired
+{ methods }`, the SPAKE2 messages, and `RejectReason::{Denied, NoOneToAccept, PasswordLockedOut}`.
+Host and viewer ship together again, as 0.5.0.
+
+*Transport.* `peet-transport` gets `Connection`, `SendStream` and `RecvStream` enums with quinn
+and iroh variants, covering what the host and core call today: open and accept (bi and uni),
+read, write, finish, close, closed, RTT and the remote identity. `FramedSend` and `FramedRecv` wrap
+the enums. Only `session.rs`, `stream.rs` and `peet-core` name quinn types (23 uses), so the change
+stays contained. The MTU setting stays quinn-only; iroh manages its own.
+
+*Viewer, CLI, MCP.*
+- `peet_core::connect` takes a `Target`: a tailnet address, or a broker ID or key. Each attempt
+  picks a path. If the saved computer has a tailnet address and Tailscale reports the peer online,
+  it uses Tailscale and falls back to the broker when that fails within 3 s. Otherwise it uses the
+  broker. Reconnects choose again every time.
+- The address box accepts 9 digits with or without spaces. The home list merges tailnet peers with
+  paired broker hosts, with online dots from directory lookups.
+- First contact by ID shows the host fingerprint. The PIN box becomes a password box for
+  `AuthRequired`, and a waiting card covers the accept prompt.
+- The session bar names the path: "Tailscale", "Broker · direct" or "Broker · relayed".
+- `peet id` prints this device's key and broker ID. `peet connect`, the other CLI commands and the
+  MCP `host` argument accept IDs. `--via tailscale|broker` forces a path for testing.
+
+*Work items.*
+1. **Spike, go/no-go. Done 2026-11-28: go** (results below). iroh between FUTURA-GPC (home) and DESKTOP-ER4U7GP (office) through a
+   relay on futura. Measure punch success, RTT and throughput for 1080p and 4K streams, direct and
+   with the relay forced. Settle these questions:
+   - Is the home line CGNAT? If so, the broker moves to a VPS.
+   - Relay behind Traefik, or on its own port?
+   - Does hole punching need QAD?
+   - Both machines are on the tailnet, so iroh will find a "direct" path over their 100.x
+     addresses unless we filter Tailscale's ranges out of its candidates. Without the filter the
+     test proves nothing.
+   - Does noq's API fit our transport enums? Does iroh's rustls/ring setup coexist with ours?
+   - Building with MSRV 1.91, and the binary size cost.
+2. Device keys: an identity module, ACLs, `peet id`, and quinn certificates from the keys in both
+   directions. **Done 2026-11-28**, notes below.
+3. Transport enums, the host accepting on both endpoints, `Target` in core. **Done
+   2026-11-28**, notes below.
+4. `peet-broker`: relay with access control, directory, SQLite, Dockerfile, Linux build in CI and
+   release. Deploy on futura with DDNS and port forwards. **Done 2026-11-28**, notes below.
+5. Host broker client: registration, heartbeat, `[broker]`, tray state and ID. **Done
+   2026-11-28**, notes below.
+6. Authorisation: `Identity` variants, `paired.toml`, Tailscale pairing, SPAKE2 password with
+   lockout, the accept prompt through the pipe and tray, paired-device management. Protocol v3.
+   **Done 2026-11-28**, notes below.
+7. Viewer, CLI and MCP as above. **Done 2026-11-30**, notes below.
+8. Installer page for broker URL and token (both install modes), docs, release 0.5.0.
+   **Built 2026-11-30**, notes below; the release itself waits for the merge.
+
+*Exit.* From DESKTOP-ER4U7GP, with the Tailscale path forced off, the viewer reaches FUTURA-GPC by
+ID, both direct and with the relay forced, after pairing each of the three ways. A host reached
+once over Tailscale then works by ID with no prompt. A wrong host key is refused. The service
+worker re-registers after a session switch.
+
+*Risks.* Relayed 4K at 12 Mbit/s eats home upload: fine for one or two sessions on a typical NBN
+plan, not for many. CGNAT on the home line rules out port forwarding. iroh is new at 1.x, and its
+quinn fork puts two QUIC stacks in every binary.
+
+*Spike results (2026-11-28).* Code in `spikes/iroh` (standalone crate, not a workspace member):
+`peet-iroh-spike host` and `view <id>` send a synthetic stream shaped like peet-host's (H.264-sized
+frames at a set bitrate, a keyframe every 120, a frame skipped while three are unacknowledged), and
+both ends log every change of selected path. Relay: `n0computer/iroh-relay:v1.5.0` on futura in
+`/mnt/kingston/dockers/peet-relay-spike`, plain HTTP behind Traefik at
+`https://peetconnect.biap.cc`, allow-list of the two spike keys, no QAD. Verdict: **go**.
+
+Network facts:
+- The home line is not CGNAT. Public IP 121.200.13.130; ports 80/443 already forward to Traefik,
+  and `*.biap.cc` is a wildcard to it. Home NAT is endpoint-independent, and its router does UPnP.
+- The office NAT is symmetric (mapping varies by destination). Its router answers UPnP discovery
+  but refuses every mapping (`NoPortsAvailable`, `PortInUse`).
+- Tailscale gets direct between the two through the home router's UPnP mapping (its peer address
+  is the router, 192.168.20.1, because the router masquerades mapped traffic).
+
+Results, office viewer to home host, 60 fps:
+
+| Path | Throughput | Skipped | Frame send→ack p50 / p95 / p99 | RTT |
+|---|---|---|---|---|
+| Own relay, relay forced | 12 Mbit/s | 0.3% | 11 / 16 / 23 ms | 10 ms |
+| Own relay, relay forced | 25 Mbit/s | 0.4% | 13 / 20 / 37 ms | 12 ms |
+| Own relay, relay forced | 50 Mbit/s | 2.2% | 16 / 24 / 66 ms | 15 ms |
+| Direct, home port mapped by UPnP (direct 37 ms after connect) | 12 Mbit/s | 0.2% | 10 / 17 / 22 ms | 8 ms |
+| Same, roles swapped: office host, home viewer mapped (direct after 47 ms) | 12 Mbit/s | 0.4% | 9 / 19 / 32 ms | 8 ms |
+| n0's public relays (nearest is US West) | 1.1 Mbit/s, rate-limited | 97% | 1.9 s | 360–800 ms |
+
+What the spike settled:
+- **The relay works behind Traefik.** No own port or certificate is needed for relaying. Home
+  upload carries 50 Mbit/s relayed, so a relay on futura is fine for a few sessions. n0's relays
+  are unusable from Australia, so we never fall back to them.
+- **Direct needs one side reachable from outside.** That means a UPnP mapping (or an easy NAT once
+  QAD is on) plus an inbound firewall allow rule on that side. Office (symmetric) to home (port
+  restricted, unmapped) cannot punch: every probe on both sides was lost.
+- **iroh's own port mapper fails on our machines.** It runs the SSDP search from 0.0.0.0, and on a
+  Windows machine with several adapters (Hyper-V, Tailscale, WireGuard) the multicast leaves by the
+  wrong one: no gateway answers. Searching from the LAN address finds it, and the home router grants
+  `AddPortMapping` and `AddAnyPortMapping`. So we map the port ourselves (`igd-next`, search bound
+  to the default-route address) and announce it with `Endpoint::add_external_addr`. Turn off
+  iroh's `portmapper` feature. Worth an upstream issue too.
+- **Bind to the default-route interface, not 0.0.0.0.** On 0.0.0.0 iroh offers every adapter as a
+  candidate (Tailscale, the Metroid WireGuard tunnel, Hyper-V) and, between two tailnet machines,
+  goes direct over Tailscale. iroh has no candidate filter (`addr_filter` only affects publishing;
+  `path_selector` is unstable), but `bind_addr` on the default-route IPv4 works. IPv6 later.
+- **Windows Firewall blocks the punched path** until the exe has an inbound UDP allow rule. Neither
+  test user is an administrator, so the rule had to be added by hand. The per-machine installer
+  must add rules for peet-host.exe and peet-viewer.exe. A per-user install gets the Windows prompt,
+  which needs an administrator, and otherwise falls back to the relay.
+- **Use the system resolver for the relay host name.** iroh's resolver queries every adapter's DNS
+  server. On FUTURA-GPC the WireGuard tunnel's server (192.168.1.1) answers with the public IP,
+  which is unreachable from inside because the home router has NAT loopback off, while Windows
+  itself picks AdGuard (futura). Plug the OS resolver into `Builder::dns_resolver`.
+- **QAD is not needed for the first cut.** With UPnP on one side, the other side's address comes
+  from the probes themselves. QAD helps two easy NATs without UPnP. It needs a UDP forward (7842)
+  and the relay holding its own certificate, so it waits.
+- **Traefik breaks the captive-portal probe.** iroh's `http://<relay>/generate_204` gets
+  redirected to HTTPS, so iroh reports a captive portal. Harmless so far; route that path over
+  plain HTTP for the real broker.
+- **API fit is good.** noq's `Connection`, `SendStream` and `RecvStream` mirror quinn's (`open_bi`,
+  `accept_uni`, `read_exact`, `write_all`, `finish`, `closed`). The differences: RTT is per path
+  (`conn.paths()`), the peer is `remote_id()`, and `export_keying_material` exists for SPAKE2
+  channel binding. iroh 1.5 uses ring and rustls 0.23 like the workspace. Its MSRV is 1.91.
+- **Size:** the spike is 14.2 MB with the workspace's release profile (thin LTO, stripped). The
+  installed peet-host.exe is 6.9 MB, so expect several MB per binary. Measure for real in item 3,
+  with `portmapper` and `metrics` off.
+- **The relay's access callback is the broker hook.** `access.http` makes the relay POST each
+  connecting endpoint ID to a URL. The directory can answer that, so the relay itself can stay the
+  stock image.
+
+*Work item 2 (2026-11-28)*: device keys.
+- **Module.** `peet_transport::identity` (re-exported from peet-core), not core: the host
+  depends on peet-transport and not on core, and the TLS configs live there. `DeviceKey` is a
+  32-byte ed25519 seed (the same seed becomes the iroh secret key in item 3); `PublicKey` prints
+  as 64 hex digits like an iroh endpoint ID, with a `fingerprint()` of the first 12 in groups of
+  four (`b448 66f9 e59f`).
+- **Two keys per machine.** The host key and the client key are separate files, because item 3
+  runs an iroh endpoint for each and two endpoints with one ID would fight over the relay. The
+  viewer, CLI and MCP share the client key. Still open after item 3 (see there): two
+  sessions at once each bind an iroh endpoint with that key.
+- **Where.**
+  - `client.key`: `%LOCALAPPDATA%\PeetConnect`.
+  - Console host: `host.key` in the same folder.
+  - Service: `host.key` in `%ProgramData%\PeetConnect`, locked to SYSTEM and Administrators like
+    host.toml, both at creation and whenever the service resets the folder.
+  - `host.pub` sits beside each host key, readable by users.
+  Keys live in local folders, never roaming `%APPDATA%`, so a roaming profile cannot copy one
+  identity to two computers.
+- **Key files.** A comment line, then the seed in hex. A file that exists but does not parse is an
+  error, never a reason to make a new key. Two processes creating the key at once both end up
+  with the same one: each writes a temporary file and hard-links it into place, and the loser
+  reads the winner's key. A host that cannot load its key runs with a temporary one and logs an
+  error. A client in the same position warns.
+- **TLS.** Certificates are self-signed Ed25519 certificates from the device keys (rcgen, from a
+  PKCS#8 wrapping of the seed). The host asks for a client certificate but does not require
+  one. Neither side checks the other's certificate. TLS 1.3's CertificateVerify still proves
+  possession of the private key, so `peet_transport::peer_key(&connection)` (the Ed25519 key out of
+  the peer's certificate, via rustls-webpki) is a trustworthy identity. No wire protocol change.
+- **Surfaces.**
+  - `peet_core::SessionInfo::host_key`.
+  - The host logs each session's device fingerprint.
+  - The control pipe gains `HostStatus.host_key` and `SessionInfo.device_key` (both
+    `serde(default)`).
+  - `peet id` prints the client key and any local host keys, read from `host.pub`, so it works
+    without admin rights for the service.
+  - `peet id <host>` prints the key a host presents.
+- **Verified on FUTURA-GPC** against its own Tailscale IP, with a new console host on port 7745
+  beside the installed 0.4.3 host:
+  - first runs created both keys;
+  - `peet id <host>` reported the same key as `host.pub`;
+  - the host logged the CLI's fingerprint;
+  - a 0.4.3 CLI connected to the new host (device `none`);
+  - the new CLI connected to the 0.4.3 host ("presents no device key").
+  Unit tests cover the RFC 8032 test vector, key file round trips, the malformed-file case,
+  certificate key extraction, and both ends learning each other's key over loopback.
+- **Not verified:** the service's `%ProgramData%` key and its ACL (no administrator here).
+
+*Work item 3 (2026-11-28)*: one transport over two stacks.
+- **`peet_transport::Connection`** is an enum over `quinn::Connection` and iroh's, with
+  `SendStream`/`RecvStream` enums inside `FramedSend`/`FramedRecv`. It covers open and accept
+  (bi and uni), close, `closed`, `close_reason`, `peer_key` and `path`. `TransportError` no
+  longer wraps quinn's error types: `Connection(Closed)` carries our own close reason (`ByPeer`,
+  `Locally`, `TimedOut`, `Other`), so callers match one type whichever stack they are on.
+  Neither `session.rs`, `stream.rs` nor `peet-core` names quinn any more. Only the host's quinn
+  accept loop in `main.rs` does.
+- **`peet_transport::broker::BrokerEndpoint`** sets up iroh as the spike prescribed:
+  - `presets::Minimal`, our relay or none.
+  - One IPv4 socket on the default-route address, found by connecting a UDP socket to 1.1.1.1
+    (nothing is sent). It falls back to 0.0.0.0 when that address is a Tailscale one (exit node).
+  - A `SystemResolver` (tokio's `lookup_host`) plugged into `dns_resolver`.
+  - Our idle timeout and keep-alive on iroh's transport config.
+  - `portmapper` and `metrics` features off. UPnP mapping waits for item 5.
+  - Dropping a `BrokerEndpoint` spawns `close()`, because iroh logs an error and aborts on a
+    plain drop. `finish_closing` lets the CLI wait up to 1 s for those closes before it exits.
+- **Path.** `Connection::path()` gives `Quic(addr)`, `Direct(addr)`, `Relay` or `Unknown`, read
+  from iroh's selected path. `SessionInfo::path` holds it at handshake time and
+  `SessionGuard::path()` the current one. `peet id <host>` prints it.
+- **ALPN `peetconnect`**, not `peetconnect/3`: the version travels in the hello on both paths,
+  so a mismatch gets the readable `UnsupportedProtocolVersion` instead of a TLS failure.
+- **Host.**
+  - The iroh listener runs only when host.toml has a `[broker]` table (`url`, `port`, default
+    7736) or `--broker-url`/`--broker-port` is given. Default installs open no new port.
+  - If it cannot bind, the host logs an error and keeps serving Tailscale.
+  - Both listeners hand connections to the same `session::run`.
+- **Authorisation until item 6.** `[allow] devices = ["<key>"]` (and `--allow-device`) admits
+  a device key on either path. Over Tailscale the tailnet identity is tried first, because it
+  names the user and node; a device rule is the fallback (so it also admits a LAN peer over
+  plain QUIC). Off the tailnet only device rules apply; anything else gets `NotAuthorised` and a
+  tray notice naming the fingerprint. A malformed key or broker URL now stops the host at
+  startup, like a TOML error.
+- **`peet_core::Target`**: `Tailnet(SocketAddr)` or `Device { key, addrs }`. `resolve` accepts
+  `KEY` or `KEY@ip[:port][,ip[:port]]` (port 7736 by default) besides the old forms, so the
+  viewer's address box takes a key too. The relay comes from `ConnectOptions::relay`, standing
+  in for the broker URL that the client config gets in item 7. The CLI has global `--relay` and
+  `--relay-only` for testing. Each session binds its own iroh endpoint, as each quinn session
+  binds its own socket. Broker IDs need the directory (items 4 to 7).
+- **MSRV 1.91.** Clippy's MSRV-aware `duration_suboptimal_units` then fired on eight
+  `Duration::from_secs(n * 60)` constants, now `from_mins`/`from_hours`.
+- **Verified on FUTURA-GPC.** A new console host ran on 7745/7746 beside the installed 0.4.3
+  host.
+  - Without a device rule, `peet id KEY@192.168.20.101:7746` got `NotAuthorised` in a second.
+  - With the CLI's key allowed, the CLI ran `id`, `monitors` and a 1920x1080 screenshot over
+    `direct 192.168.20.101:7746`. The viewer streamed monitor 0 over iroh (NVIDIA encoder,
+    D3D11 decoder at 1080p).
+  - The Tailscale path still worked from the new CLI and from the 0.4.3 CLI, and was labelled
+    with the tailnet user.
+  - A wrong port failed with "timed out".
+  - The `relay_probe` example came online at the spike relay in 3.3 s with the allowed spike
+    key, and without the `--dns` override the spike needed, which confirms the resolver fix. A
+    temporary key was refused.
+  - Unit tests: a direct iroh round trip between two endpoints (keys checked both ways), a
+    dial with no relay and no address, the quinn loopback test on the enum, `resolve` for keys
+    and addresses, and the `[broker]`/`devices` config.
+- **Not verified:** a full relayed session (the spike relay admits only the spike's two keys;
+  item 4 brings our own relay), and anything across two machines.
+- **Open:**
+  - Two sessions at once from one machine each bind an iroh endpoint with the client key. That
+    is harmless direct, but on the relay the second registration displaces the first. Item 7
+    should share one client endpoint per process, and decide what the viewer and MCP running
+    together means.
+  - The default-route address is read once at bind. A host whose LAN address changes keeps a
+    dead socket until it restarts.
+  - Binary size roughly doubles. With the release profile, peet-host.exe went from 6.9 MB
+    (installed 0.4.3) to 14.4 MB and peet.exe from 6.6 MB to 14.0 MB, even with `portmapper`
+    and `metrics` off. Expect about the same for the viewer. Worth trying `opt-level = "s"` for
+    the iroh and noq crates before 0.5.0 ships.
+
+*Work item 4 (2026-11-28)*: the broker, deployed.
+- **One process, two ports.** iroh-relay's own route table (`Handlers`) takes only synchronous
+  handlers on exact paths, and its builder is crate-private, so `/v1` cannot live inside the
+  relay's HTTP server. `peet-broker serve` runs the stock relay service (`Server::spawn`,
+  plain HTTP on 3340) and an axum app for `/v1` (3341). The reverse proxy sends `/v1` to 3341
+  and everything else to 3340, so clients see one URL for both.
+- **`crates/peet-broker-api`** holds the wire types, `HostId` (nine digits, shown `123 456 789`,
+  parsed with or without spaces or dashes) and request signing. Each request carries `peet-key`,
+  `peet-time` and `peet-signature` headers. The signature is Ed25519 (ring) over a context
+  string, the method, the path and query, the time and the body's SHA-256. The broker refuses
+  a time more than 5 minutes off. The crate depends only on ring and serde, so the broker does
+  not link quinn.
+- **Routes.**
+  - `GET /v1/health` (unsigned).
+  - `POST /v1/register`: a new key needs a token. A known key re-registers without one, keeps
+    its ID and may rename; changing kind is a 409.
+  - `POST /v1/heartbeat`: updates last seen and optionally the name.
+  - `GET /v1/hosts/{id}`: registered callers only, so IDs cannot be enumerated from outside.
+    It returns key, name, online and last seen. "Online" means connected to the relay now, or
+    a heartbeat in the last 90 s.
+- **Storage.** SQLite (rusqlite, bundled, WAL) with `devices` and `tokens`. Tokens (`pbt_` and 48
+  hex digits) are stored only as their SHA-256 and shown once. Admin subcommands work on the
+  file directly, beside the running server: `token create|list|revoke`, `device list|remove`.
+  Host IDs are random in 100 000 000 to 999 999 999, retried on a clash.
+- **Relay gate.** An `AccessControl` over an in-memory allow-list. It is loaded at start,
+  updated on registration and reloaded from the database every 10 s. A device removed by the
+  admin command is disconnected from the relay (`Clients::disconnect`). Refused devices retry
+  with backoff, so refusals log at debug, and iroh-relay's per-attempt warning is filtered by
+  default.
+- **Captive-portal probe.** The plan was to let `http://<relay>/generate_204` through Traefik
+  over plain HTTP. That cannot be done with labels. The `web` entrypoint's HTTPS redirect is a
+  generated router at priority MaxInt64-1, and Traefik caps user routers at MaxInt64-1000 (a
+  router above that is disabled with an error). Instead `BrokerEndpoint` turns off iroh's
+  `captive_portal_check`. With one relay of our own it adds nothing: behind a real portal the
+  relay connection fails anyway.
+- **Packaging.** `bins/peet-broker/Dockerfile` (built from the repo root; rust:1-bookworm, then
+  debian:bookworm-slim, uid 10001, `/data` volume, 85 MB). There is also a `.dockerignore`, the
+  compose file in `bins/peet-broker/deploy/`, and `bins/peet-broker/README.md` for operators.
+  - CI: the existing Ubuntu job already builds and tests the workspace, broker included. A new
+    `broker-image` job builds the image.
+  - Release: a `broker` job pushes `ghcr.io/billpeet/peet-broker:{version,latest}` (no `latest`
+    for pre-releases) and attaches `peet-broker-<version>-linux-x64` to the draft. Neither job
+    has run yet. The first GHCR push creates a private package; make it public, or log in on
+    futura, before deploying from it.
+- **Deployed on futura** at `/mnt/kingston/dockers/peet-broker`. `src/` is a copy of the working
+  tree; the image `peet-broker:local` is built there, and the data lives in the named volume
+  `peet-broker_peet-broker-data`. Traefik serves `https://peetconnect.biap.cc` (Let's Encrypt).
+  No new port forwards or DNS records: 443 already forwards to Traefik and `*.biap.cc` is a
+  wildcard. QAD (UDP 7842) is not deployed. The spike stack is down (`docker compose down`;
+  its folder is still there).
+- **Production state.** Token 1, "FUTURA-GPC development (M9)", enrolled FUTURA-GPC's client key
+  as a viewer and its console host key as host **535 615 184**. The token itself is recorded
+  nowhere; revoke it with `token revoke 1` once it is no longer wanted.
+- **Verified.**
+  - Locally on FUTURA-GPC, a broker with a fresh database: a registration without a token got
+    403; a bad token got 403; a viewer and a host enrolled; the client reached the relay only
+    after registering; lookup and heartbeat worked.
+  - A full session went through our relay with only the host key (`--relay-only`: `id` and a
+    1080p screenshot, `via relayed`). Without `--relay-only` it went direct on the LAN, the
+    host's address learnt through the relay.
+  - `device remove` disconnected the host from the running relay within the refresh, and later
+    connections were refused.
+  - Through Traefik on futura: health, a 401 for unsigned lookups, and a temporary key refused
+    by the relay.
+  - The same relay-only session against `https://peetconnect.biap.cc`: `id` in 1.25 s and a
+    screenshot. With the relay allowed it went direct on the LAN. The lookup showed host
+    535 615 184 online.
+  - Unit tests: signing and tampering, `HostId` text, JSON shapes, the database, the relay
+    allow-list, and the whole register, heartbeat and lookup flow through the axum router.
+- **Not verified:** the CI and release jobs (they run on push), and a session across two
+  machines through the production relay (the item 5 to 7 exit tests).
+- **Open:**
+  - An endpoint takes 3 s (local relay) to 6 s (futura) to report online after binding. That
+    looks like net-report probe timeouts. Dialling does not wait for it, but a host shows
+    online that much later after it starts.
+  - Closing an iroh endpoint with a relay attached takes about 1 s, so the CLI's
+    `finish_closing` now waits up to 3 s.
+  - No rate limit on registration attempts.
+  - A signed request could be replayed within the 5-minute window by someone who could read
+    it, which TLS prevents.
+  - Nothing backs up the database yet.
+
+*Work item 5 (2026-11-28)*: the host registers, and says so.
+- **Directory client** in `peet_transport::directory`, so the viewer can use it in item 7. It
+  uses reqwest, which iroh already links (one version in the tree), with rustls, ring and the
+  embedded Mozilla roots that iroh trusts for the relay. Host names resolve through the OS.
+  `Directory::{register, heartbeat, host}` sign every request; errors come back as
+  `Unreachable` (short: "cannot connect: ..." or "timed out"), `Refused { status, message }`
+  (the broker's own words) or `BadResponse`.
+- **`[broker]`** gains `token` (`--broker-token`) and `upnp` (default true). The template
+  header documents the table. `peet-host --install` writes the broker flags into a new
+  host.toml like the others.
+- **Order at startup.** The host registers first (at most 5 s), then binds the iroh endpoint.
+  The relay admits registered keys only, and an endpoint it refused waits out iroh's backoff
+  (up to 16 s) before trying again. When registration succeeds later, the host calls
+  `network_change()` to redial the relay at once.
+- **Staying registered** (`bins/peet-host/src/broker.rs`). It heartbeats every 30 s. A 403 on a
+  heartbeat means an operator removed the device, so the host registers again: with a valid
+  token it enrols afresh and gets a **new** ID. To keep a host out, revoke its token too (the
+  broker README says so). With no token configured the state is "needs token"; a refusal
+  retries every 10 min; an unreachable broker retries at 5 s doubling to 5 min, and a failed
+  heartbeat just tries again at the next beat. A refusal clears the ID from the status; an
+  unreachable broker keeps it.
+- **Relay link.** `BrokerEndpoint::relay_state()` is a watch over iroh's `home_relay_status`:
+  disabled, connecting, connected, refused (auth denied) or failed.
+- **UPnP.** `BrokerEndpoint::keep_port_mapped` maps the endpoint's port with `igd-next`
+  (`aio_tokio`, no default features, over the hyper already in the tree), searching from the
+  endpoint's own LAN address as the spike found necessary. It asks for the same external port,
+  then any port. A router whose external address is private or CGNAT is skipped. The mapped
+  address goes to iroh with `add_external_addr`. Lease 1 h, renewed every 20 min, retried
+  every 5 min after a failure (logged once at info). It is removed at shutdown before the
+  socket closes.
+- **Control pipe.** `HostStatus.broker: Option<BrokerStatus>` (`serde(default)`, so an old
+  tray reads a new host and the reverse): URL, local address or bind error, registration
+  state, host ID, relay link and mapped address. `BrokerStatus::summary()` makes the
+  one-line description the tray shows. `PEETCONNECT_CONTROL_PIPE` overrides the pipe name for
+  host and tray, so a development host can run beside an installed one.
+- **Tray.** Under the state line: the broker line ("Broker: online, router port mapped",
+  "Broker: needs an enrolment token in the configuration", "Broker unreachable: ...") and
+  "Copy host ID 535 615 184", which puts the nine digits on the clipboard. The tooltip
+  gains an "ID ..." line.
+- **Verified on FUTURA-GPC.** A console host (7745/7746, beside the installed 0.4.3 host, own
+  pipe name) with `[broker] url = "https://peetconnect.biap.cc"` and no token:
+  - It registered in 60 ms as 535 615 184 (the key is already enrolled), mapped
+    121.200.13.130:7746 on the home router in 1.3 s, and joined the relay 3 s after start.
+    The pipe reported all of it.
+  - `peet --relay-only id <key>` reached it through the production relay.
+  - A shutdown over the pipe removed the router mapping.
+  - Against a local broker with a fresh database: no token gave "needs token" (and an error
+    in the log naming the setting). `--broker-token` enrolled it. `device remove` was
+    noticed at the next heartbeat and the host enrolled again with a new ID. After
+    `token revoke` plus `device remove` the state became refused ("the enrolment token is
+    not valid"). Stopping the broker gave "unreachable" at the next heartbeat; it returned
+    to registered once the broker was back.
+  - Unit tests: the directory client over real HTTP against the broker's router (in
+    `peet-broker`), status JSON from older hosts, the summary lines, retry backoff, the
+    `[broker]` keys, public-address checks for UPnP.
+- **Not verified:**
+  - The tray menu itself. The installed tray holds the single-instance mutex, and the summary
+    lines are unit-tested.
+  - A direct connection from outside through the UPnP mapping. It needs the office machine
+    and an inbound firewall rule for the development exe, so it is left for the exit test.
+  - The service worker re-registering after a session switch (needs an administrator).
+- **Open:**
+  - Host IDs change when a removed host enrols again. That is right after a deliberate
+    removal, but a paired viewer (item 6) will hold the old ID. Item 7 should look hosts up
+    by key as well as by ID.
+  - The broker could tell the host apart from other refusals with error codes rather than
+    status plus text. Not needed yet.
+  - `peet id` does not show the host ID yet (item 7). *Item 6: `peet id <host>` prints the
+    broker ID from the hello.*
+  - Release peet-host.exe grew from 14.4 MB (item 3) to 17.0 MB. reqwest was in the tree
+    but unused until now, so its HTTP client code is new to the binary, and so are igd-next
+    and its XML parser. That adds to the `opt-level = "s"` case for 0.5.0.
+
+*Work item 6 (2026-11-28)*: pairing.
+- **Protocol v3.** `ServerHello::Accepted` gains `broker_id`. New: `ServerHello::AuthRequired
+  { host_name, methods, password }` (methods `Password` and `Accept`; `password` carries the
+  Argon2id salt and settings), `ServerHello::Spake`, `ServerHello::SpakeConfirm`, and the viewer's
+  `ClientAuth::{Password, Confirm, RequestAccept}`. New reject reasons, appended so the old
+  indices hold: `Denied`, `NoOneToAccept`, `NoAnswer`, `PasswordIncorrect`, `PasswordLockedOut`.
+  `ClientHello` is unchanged and `Rejected` keeps index 1, so a v2 peer still reads
+  `UnsupportedProtocolVersion` (a test pins the bytes).
+- **Who a peer is.** `auth::Identity` is `Localhost`, `Tailscale { node, user, tags }` or
+  `Device { key, label }`. Over Tailscale the allow-list comes first; then, on either path, a key
+  in `[allow] devices` or in `paired.toml`. An unknown key off the tailnet may pair; over
+  Tailscale it is still `NotAuthorised`. Order in the handshake: version, paused, identity
+  (pairing if needed), PIN, codec. The PIN still applies to every path and every connection.
+- **`paired.toml`** beside host.toml (`%ProgramData%` for the service, locked like host.toml and
+  re-secured by `machine::secure`). Written whole through a temporary file. Entries: key, label,
+  `paired_by` (`tailscale`, `password`, `accept`), `paired_unix`. A file that exists but does not
+  parse is never overwritten: pairing then works in memory until the host stops, with an error
+  in the log.
+- **Tailscale pairing.** While the host has a `[broker]` table, a viewer the tailnet allow-list
+  admits is added to `paired.toml` as it connects (labelled `node (user)`), and the hello tells
+  it the broker ID. Hosts without `[broker]` record nothing.
+- **Password.** `peet-host --set-password` (asked twice without echo at a console, or one line
+  of standard input; at least 8 characters) writes `[broker] password = "argon2id$m=..,t=..,p=..
+  $salt$secret"` with toml_edit, keeping the file's comments; `--clear-password` removes it;
+  `--for-service` edits the `%ProgramData%` file. Argon2id at OWASP's minimum (19 MiB, t=2,
+  p=1); a viewer refuses settings above 256 MiB, t=16, p=8. SPAKE2 is RustCrypto `spake2` 0.4
+  (the 0.5 line is still pre-release); the identities include both device keys. Key
+  confirmation is an HMAC under the SPAKE2 key over a label and 32 bytes of TLS exported keying
+  material (`Connection::channel_binding`, both stacks), so the exchange is bound to the one TLS
+  session. The viewer checks the host's confirmation too, and refuses an `Accepted` that skips
+  it (`ConnectError::HostUnproven`). The stored secret is password-equivalent, which is why it
+  lives only in the protected host.toml.
+- **Lockout.** Five wrong passwords from one key in a sliding 10 minutes lock that key out;
+  twenty from all keys together suspend password pairing for everyone, because new keys cost
+  nothing. That second limit lets a stranger block the password for 10 minutes; the accept
+  prompt and Tailscale pairing still work then. Each wrong password is a tray notice
+  ("wrong password (2 of 5 before a lockout)").
+- **Accept prompt.** `[broker] accept_prompt` (default true). Offered only when a control client
+  has sent `Request::AnswerAccessRequests` and the input desktop is `Default` (not the lock
+  screen or UAC; a console host that cannot open the input desktop counts as locked). One
+  request at a time; a second device gets `Busy`. The host sends `Notice::AccessRequest` to
+  answering clients only and waits 60 s for `Request::AnswerAccess`; it withdraws the request
+  (`AccessRequestEnded`) when the viewer leaves or time runs out. Accept admits the session,
+  Always allow pairs the key, Deny refuses it and refuses that key again without asking for
+  10 minutes. The tray subscribes only after a status with `accept_prompt` set: a 0.4 host drops
+  a client that sends a request it does not know.
+- **Tray.** A task dialog on its own thread (Accept / Always allow / Deny as command links, Deny
+  the default, a countdown in the footer, topmost). It closes itself when the request ends, and
+  closing it by hand is Deny. Task dialogs exist only in Common Controls 6, so `peet-winres`
+  gained `embed_with_icons_and_common_controls`, which embeds a manifest; only the tray uses it.
+  Menu: "Paired devices (n)" lists how new devices get in, then each device ("Remove office-pc
+  (b448 66f9 e59f)", with how it paired); removing asks first, then sends `Request::Unpair`,
+  and the host ends that device's sessions. The single-instance mutex now follows
+  `PEETCONNECT_CONTROL_PIPE`, so a development tray runs beside the installed one.
+- **Control pipe.** `HostStatus` gains `paired`, `password_set` and `accept_prompt`
+  (`serde(default)`).
+- **Client.** `ConnectOptions` gains `password`, `request_access` and `on_waiting`.
+  `ConnectError::AuthRequired { host_name, methods }` when the options give no way in the host
+  offers (the viewer asks and reconnects, like the PIN), and `HostUnproven`. `SessionInfo`
+  gains `broker_id`. The viewer maps the new reject reasons to sentences and does not retry
+  them; its password box and waiting card are item 7. The CLI has global `--password`
+  (`PEET_PASSWORD`), `--request-access` and `--key <file>` (a throwaway device key, for testing).
+- **Linux build.** `peet-host` named `peet_transport` in `config.rs` since item 3 while depending
+  on it only on Windows, which would have failed the Ubuntu CI job. peet-transport and
+  peet-control are now ordinary dependencies; `cargo check` of the workspace for Linux (WSL) is
+  clean with `-D warnings`.
+- **Verified on FUTURA-GPC**, a console host on 7745/7746 with its own pipe, `[allow] users` for
+  my tailnet login, the production broker, a password, and a development tray:
+  - A fresh key directly over the LAN: no password gave `AuthRequired` ("enter its password");
+    a wrong one `PasswordIncorrect`; the right one connected and paired it (`paired_by =
+    "password"`), about 0.7 s for the whole debug-build command; the next connection needed
+    nothing.
+  - Five wrong passwords from one key, then the right one: `PasswordLockedOut`. Another key with
+    the right password paired at once.
+  - The real client key relay-only before any pairing: `AuthRequired`. Then one `peet id` over
+    Tailscale (printed `broker ID 535 615 184`, paired `tailscale`), then relay-only again:
+    connected via relayed, no prompt.
+  - `--request-access` from a fresh key: the dialog appeared over the running apps with a
+    countdown (screenshot taken through the host). Always allow (clicked through UI
+    Automation) admitted and paired it. Deny gave `Denied`, and the same key again was refused
+    in 144 ms without a dialog. A viewer killed while waiting: the host noticed at the idle
+    timeout (about 7 s) and the dialog closed itself.
+  - `unpair` over the pipe removed the client key; relay-only got `AuthRequired` again.
+  - Unit tests: SPAKE2 both ways, wrong password, a different channel binding, verifier text,
+    Argon2id limits; channel bindings equal at both ends on real quinn and iroh connections;
+    v2-compatible reject bytes; `paired.toml` round trip and the unreadable-file case; lockout
+    per key and overall; the host.toml edit keeping comments; control JSON shapes.
+- **Not verified:**
+  - The tray menu's Paired devices submenu and its remove confirmation (the request it sends was
+    tested over the pipe).
+  - The locked-screen rule, and `NoOneToAccept` (both need the screen locked, or a host with no
+    password and no tray).
+  - Ending a live session on unpair.
+  - The service: `--set-password --for-service`, `paired.toml` under `%ProgramData%`, the prompt
+    with the worker as SYSTEM and the tray as the user (needs an administrator).
+  - Anything across two machines (the item 7 exit test).
+- **Open:**
+  - Prompt spam. With the port mapped by UPnP anyone can reach the endpoint directly, and new
+    keys are free, so a stranger can raise one dialog after another (one at a time, each Deny
+    blocking only that key). A global rate limit on prompts, or prompts only for registered
+    devices, may be needed. Default `accept_prompt = true` makes this matter.
+  - Labels of password and accept pairings are the viewer's own `client_name`; only the
+    fingerprint is trustworthy, and the dialog shows it.
+  - A denied key is refused for 10 minutes even if it then knows the password.
+  - Password and PIN overlap. With a password set, the PIN adds little off the tailnet.
+  - Binary size: spake2 0.4 brings curve25519-dalek 4 beside iroh's 5.
+
+*Work item 7 (2026-11-30)*: reaching hosts by ID.
+- **`client.toml`** (`peet_core::config`): `[broker] url` and `token`, in
+  `%LOCALAPPDATA%\PeetConnect` beside `client.key`, falling back to `%ProgramData%\PeetConnect`
+  for a per-machine install (item 8 writes that one). A file that exists but does not parse is an
+  error, never skipped. `ConnectOptions::broker` defaults to it; `ConnectOptions::relay` is gone
+  (the relay is the broker's URL).
+- **Registration.** A viewer registers lazily: the first lookup the broker refuses with 403
+  registers the device as a viewer (under the machine's name; the viewer, CLI and MCP share the
+  key), with the token from the settings, and tries again. Without a token that fails as
+  `ConnectError::NotRegistered`, naming `peet broker --token`.
+- **Broker route.** `GET /v1/host-keys/{key}` looks a host up by key (registered callers only,
+  like `/v1/hosts/{id}`). It finds a host that enrolled again under a new ID, gives online state
+  for hosts saved by tailnet address, and doubles as the registration check before a dial by key.
+  Redeployed on futura (the image is built from the working tree as before).
+- **Known hosts** (`peet_core::known`, `known_hosts.toml` beside `client.key`): one entry per
+  host key with its name, broker ID and broker, and last tailnet address. Written after every
+  successful connection by viewer, CLI and MCP alike, re-read before each write so two processes
+  do not lose each other's entries; an address or ID that moves to another key is taken from the
+  old entry. A broken file is left alone and not used. This is where the plan's "favourite holds
+  the host's ID and pinned key" lives: the viewer's favourites stay plain target strings, and the
+  known hosts link a tailnet address, an ID and a key to each other.
+- **Pinning.** Through the broker the host must present the pinned key: an ID whose directory key
+  differs, or a connection presenting another key, is `ConnectError::WrongHost` ("this is not the
+  computer you connected to before..."). Over Tailscale the tailnet vouches for the address, so a
+  new key there replaces the pin (a reinstalled host). An ID the directory no longer knows is
+  looked up by the pinned key, so a re-enrolled host is found under its new ID.
+- **Route** (`peet_core::route`). `Target` gains `Id(HostId)`; `resolve` takes nine digits with or
+  without spaces or dashes. With `Via::Auto`: if the target has a tailnet address (given, or linked
+  in the known hosts) and the broker could also reach it, Tailscale is tried when LocalAPI says the
+  peer is online (any non-Tailscale address is simply tried), with 3 s for the QUIC connection
+  (`TAILNET_FALLBACK`; the handshake, which may wait a minute for the accept prompt, is not
+  limited). Otherwise, or on failure, the broker: a lookup (by ID, or by the pinned key), refusing
+  an offline host at once (`ConnectError::Offline`) instead of waiting out the dial, then iroh
+  directly and through the relay. Handshake refusals over Tailscale do not fall back. `Via::Tailscale`
+  and `Via::Broker` force one path. `ConnectError::is_final` tells the viewer which errors not to
+  retry.
+- **One endpoint per process.** Broker sessions share one iroh endpoint per key and relay
+  (`route::shared_endpoint`, weak references; `EndpointGuard::Iroh` now holds an `Arc`), so the MCP
+  server's sessions to several hosts no longer displace each other on the relay. Separate processes
+  still do: iroh-relay 1.5 keeps the newest connection for a key active and parks the older one,
+  so the older process's relayed (not direct) traffic stops while the newer runs. A CLI command
+  run during a relayed viewer session can stall the viewer for its duration.
+- **CLI.** Global `--broker URL` (replacing `--relay`), `--via auto|tailscale|broker`,
+  `--relay-only` (no longer needs `--relay`). Every host argument and the MCP `host` property take
+  IDs and keys. `peet broker [--url U] [--token T] [--clear]` writes the user's client.toml and
+  registers (or shows the state). `peet hosts` lists the known hosts with ID, tailnet address,
+  fingerprint and the broker's online state. `peet id` prints the running host's broker ID (from
+  its control pipe) besides the keys; `peet id <host>` says when it was a first contact.
+- **Viewer.**
+  - The address box takes IDs (placeholder "Search, or type a tailnet name, IP or nine-digit
+    ID"); IDs are stored in one spelling (`535 615 184`), and settings saved under another are
+    merged on load.
+  - Home: the discovery thread asks the broker every 30 s about every known host. Those answers
+    count as peers for online dots (an online match wins over an offline one, so a computer off the
+    tailnet but reachable by the broker shows online), matched by ID, key, or tailnet address and
+    port. Known hosts the broker knows that no card shows get a card (by ID).
+  - A host that does not know this device: back on the home screen with the error, a password box
+    (when the host offers passwords) and "Ask to be let in" (when it offers the prompt). A wrong
+    password clears the box. While asking, the connecting card reads "Waiting for someone at
+    {host} to accept / They have a minute to answer", with Cancel.
+  - Session bar: the path in the stats pill ("Tailscale", "Direct", "Broker · direct", "Broker ·
+    relayed", updated every second), and on a first contact an amber "New computer · key b448
+    66f9 e59f" chip. The tray now shows "Host key b448 66f9 e59f" under the ID so the person there
+    can compare.
+  - `--password` (`PEET_PASSWORD`) and `--request-access` flags, mirroring the CLI; they made the
+    tests possible without sending input to this machine.
+  - The session thread waits for dropped endpoints to close before its runtime goes (iroh logged
+    "Endpoint dropped without calling close" at every session end), and so does `peet mcp` on exit.
+- **Stack.** `connect`'s future grew past the 1 MiB main-thread stack in debug builds of `peet mcp`
+  (a stack overflow on the first broker call). The dial and the handshake are boxed now.
+- **Verified on FUTURA-GPC**, the console host on 7745/7746 (password set, development tray) and
+  the production broker:
+  - Viewer, fresh known hosts, `--connect 535615184`: back home with "FUTURA-GPC M9 test does not
+    know this device yet (enter its password, or ask someone there to accept)", the password box
+    and "Ask to be let in". With `--request-access`: the waiting card; Accept in the tray (UI
+    Automation) started the session, "Broker · direct", with the "New computer" chip.
+  - CLI: the pinned ID without a password gave the hint; `--password` paired it (1.7 s, direct on
+    the LAN); then plain `id` worked (relayed at handshake time). `peet hosts` showed it online.
+  - After one `peet id 100.106.202.97:7745` (Tailscale), the ID went over Tailscale in 0.1 s;
+    `--via broker` with the tailnet address went direct through iroh; `--via tailscale` with the
+    ID went over Tailscale; `--via broker --relay-only` relayed.
+  - Tailnet address in the known hosts pointed at a dead port: the ID fell back to the broker,
+    4.3 s in all.
+  - Pinned key altered: `--via broker` with the ID refused with the wrong-host sentence; the
+    tailnet address over the broker got "the broker does not know this computer"; over Tailscale
+    the pin moved to the real key. An unused ID: "no computer has ID 123 456 789".
+  - MCP with `--via broker`: `peet_monitors` for "535 615 184" and for the tailnet address in one
+    server, sharing one endpoint, exited cleanly.
+  - Viewer home: the ID card online through the broker, an item 3 card saved by key linked to the
+    same host, duplicate spellings merged. A wrong password (`--password`) over the broker came
+    back with "wrong password" and an empty, focused password box.
+  - Unit tests: client.toml round trip and bad URL, known-hosts linking and moving and the broken
+    file, ID parsing, peer matching by ID, key and address with port, ID normalisation, the
+    host-key route and directory client.
+- **Not verified:**
+  - Anything across two machines: the M9 exit test is next, from DESKTOP-ER4U7GP with
+    Tailscale forced off.
+  - The tray's new key line on screen.
+  - Typing into the viewer's password box and clicking "Ask to be let in" (exercised through the
+    equivalent flags; the button only sets the flag and connects).
+  - A viewer whose device is not registered yet registering with a token (the test key was
+    already enrolled).
+- **Open:**
+  - The fingerprint shows after the first connection, not before it; with a password the PAKE
+    already stops an impostor, but with Accept the user only learns afterwards.
+  - Relay displacement between processes (above).
+  - A broker answer is trusted for "offline" and the dial is skipped; a host that has just started
+    can take 3 to 6 s to show online.
+  - The viewer reads client.toml at each connection and every 30 s; it has no settings screen for
+    the broker yet (item 8's installer writes the file).
+
+*Exit test (2026-11-30)*, from DESKTOP-ER4U7GP (office) to the FUTURA-GPC console host on
+7745/7746 (home; password set, development tray, UPnP on, which mapped 121.200.13.130:7746),
+through the production broker. Release builds of `peet` and `peet-viewer` in `C:\PeetConnect\m9`
+on the office machine. Its new client key (`1980 d0ce 4e6c`) was enrolled with a token made for the
+test and revoked straight after; the token is not in its client.toml. The viewer gained `--via` for
+this. Every connection below used `--via broker` unless it says Tailscale.
+- **Password:** by ID with nothing: "does not know this device yet"; with the password: paired,
+  1.3 s, direct to the mapped port, flagged as a first contact. Then no prompt, relayed at
+  handshake time; `--relay-only` relayed. A 1920x1080 screenshot (1.4 MB) took 2.6 s and 1.7 s
+  relayed.
+- **Accept:** unpaired on the host, then `--request-access` from the office printed "Waiting for
+  someone at FUTURA-GPC M9 test to accept..."; Always allow in the tray (UI Automation) admitted it
+  directly and paired it (`paired_by = "accept"`). Then no prompt, also relay-only.
+- **Tailscale:** unpaired, known hosts deleted. One `peet id 100.106.202.97:7745` over Tailscale
+  paired it and pinned the key; by ID through the broker it then connected with no prompt and no
+  first-contact flag; relay-only too; Auto by ID chose Tailscale.
+- **Wrong key:** the office's pinned key altered: refused with the wrong-host sentence.
+- **Viewer:** started in the office desktop session (a scheduled task with `/it`, since SSH sessions
+  have no desktop), `--connect 535615184 --via broker`: connected relayed, D3D11 decoding 1080p, and
+  the session bar read "Broker · direct", 8 ms, a few seconds later.
+- **Not met: the service worker registering again after a session switch.** Neither machine's
+  user is an administrator, so the service cannot be installed; this joins the M4 and M7 service
+  checks that wait for one.
+
+*Work item 8 (2026-11-30)*: installer, docs, release preparation.
+- **Installer page** "Reach computers off the tailnet" (after the service page, both modes,
+  skipped on `/UPDATE`): broker URL and enrolment token, both optional; the URL must start with
+  `https://` or `http://`, and a token needs a URL. Silent: `/BROKERURL=` and `/BROKERTOKEN=`.
+  - Host side: per-user, `peet-host --set-broker <url> --broker-token <token>` as the installing
+    user (their console host's `%APPDATA%` host.toml). Per-machine with the service: `--install`
+    gets `--broker-url`/`--broker-token` when it creates the service's host.toml, otherwise
+    `--set-broker --for-service`, before the service starts. Per-machine without the service: the
+    installing user's console-host file.
+  - Client side: per-user, `peet broker --url --token --no-register` as the installing user;
+    per-machine, `peet broker --machine` into `%ProgramData%\PeetConnect\client.toml`.
+- **`peet-host --set-broker URL [--broker-token T] [--for-service]`** edits `[broker]` in place
+  with toml_edit like `--set-password` (shared `edit_broker`), validating the URL.
+- **`peet broker --machine` and `--no-register`.**
+- **Machine-wide client settings are trusted only from Administrators.** Testing `--machine`
+  unelevated showed that any user can create `%ProgramData%\PeetConnect` (nothing had yet) and
+  write a client.toml there that every user's viewer would read: one user could send everyone's
+  viewer to a broker of their choosing. `ClientConfig::load` now ignores the machine file (with a
+  warning) unless both it and its folder are owned by SYSTEM or Administrators
+  (`config::owned_by_administrators`, `GetNamedSecurityInfoW`). `peet broker --machine` refuses,
+  and removes what it wrote and an empty folder it made, when that does not hold.
+- **Accept prompts are rate limited.** After five prompts in 10 minutes that ended without a yes
+  (declined, unanswered, or the viewer left), the host stops offering the prompt until the oldest
+  ages out (`auth::UNANSWERED_PROMPTS`). Accepted prompts do not count. A stranger can still
+  cost the person five dialogs per 10 minutes; the password stays offered.
+- **Docs.** README: the broker in the introduction and layout, a section "Off the tailnet: the
+  broker" (setup by installer or by hand, the three ways in, pinning, the CLI), the MCP tool list.
+  `bins/peet-broker/README.md`: tokens via the installer or `--set-broker`. PACKAGING.md: the
+  broker page. CHANGELOG: the 0.5.0 notes under Unreleased.
+- **Verified:** `cargo xtask dist` built the installer (Inno Setup 6.7.3, installed per-user with
+  winget for this); the wizard showed the broker page after Tasks (driven with UI Automation,
+  cancelled before installing; the installed 0.4.3 was untouched). `--set-broker` on a new file
+  (template header plus `[broker]`), a bad URL refused, the edit beside a password (unit test).
+  The ownership check: a user's file refused, `%ProgramData%` accepted (unit test);
+  `peet broker --machine` unelevated refused and left nothing behind.
+- **Not verified:** an actual install with the page filled in, in either mode (it would replace
+  this machine's 0.4.3; the per-machine path needs an administrator anyway), and the wizard's URL
+  check (its edit boxes are not reachable through UI Automation).
+- **Sizes (release, this build):** peet-host 18.2 MB, peet 16.5 MB, peet-viewer 23.6 MB,
+  peet-tray 1.4 MB; the installer is 17.7 MB (about 10 MB for 0.4). `opt-level = "s"` for the
+  iroh and noq crates was not tried.
+
+Clean-up when M9 lands: remove the `peet-relay-spike` folder on futura (the stack is already down)
+and the "PeetConnect iroh spike" firewall rule on FUTURA-GPC. Revoke the development token if it
+is no longer wanted.
+
+**Later.** Audio, multi-viewer, HEVC/AV1, Linux host (PipeWire), Android viewer.
 
 ## Known hard parts
 

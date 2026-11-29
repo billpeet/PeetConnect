@@ -1,5 +1,6 @@
 //! Home screen data: the viewer's saved settings (favourites, recents, defaults) and a
-//! background discovery thread that keeps the tailnet device list fresh.
+//! background discovery thread that keeps the tailnet device list fresh and asks the broker
+//! which known computers are online.
 //!
 //! The settings file lives at `%APPDATA%\PeetConnect\viewer.toml`.
 
@@ -12,11 +13,14 @@ use serde::{Deserialize, Serialize};
 
 const MAX_RECENTS: usize = 8;
 const REFRESH: Duration = Duration::from_secs(3);
+/// The broker is asked every this many refreshes (30 s).
+const BROKER_EVERY: u32 = 10;
 
 /// A host the user connects to, as shown on the home screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
-    /// What we connect to: a Tailscale IP or MagicDNS name, optionally with `:port`.
+    /// What we connect to: a Tailscale IP or MagicDNS name, optionally with `:port`, or a
+    /// broker ID.
     pub target: String,
     /// Friendly name for display.
     pub name: String,
@@ -62,13 +66,41 @@ impl ViewerConfig {
         let Some(path) = Self::path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&path) {
+        let mut config = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|err| {
                 tracing::warn!(path = %path.display(), %err, "bad viewer config; using defaults");
                 Self::default()
             }),
             Err(_) => Self::default(),
+        };
+        config.normalise();
+        config
+    }
+
+    /// One spelling per broker ID (`535 615 184`), merging entries saved under another.
+    fn normalise(&mut self) {
+        let fix = |target: &mut String| {
+            if let Ok(id) = target.parse::<peet_core::HostId>() {
+                *target = id.to_string();
+            }
+        };
+        for list in [&mut self.favourites, &mut self.recents] {
+            for saved in list.iter_mut() {
+                fix(&mut saved.target);
+                if saved.name.parse::<peet_core::HostId>().is_ok() {
+                    saved.name.clone_from(&saved.target);
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            list.retain(|s| seen.insert(s.target.clone()));
         }
+        self.names = std::mem::take(&mut self.names)
+            .into_iter()
+            .map(|(mut target, name)| {
+                fix(&mut target);
+                (target, name)
+            })
+            .collect();
     }
 
     pub fn save(&self) {
@@ -167,15 +199,22 @@ impl ViewerConfig {
     }
 }
 
-/// One tailnet device, as discovered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One tailnet device as discovered, or a known computer as the broker reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Peer {
     pub name: String,
     pub dns_name: String,
-    /// Primary Tailscale IP; what we connect to.
+    /// Primary Tailscale IP, or the broker ID; what we connect to.
     pub target: String,
     pub os: String,
     pub online: bool,
+    /// From the broker: the computer's ID.
+    pub broker_id: Option<peet_core::HostId>,
+    /// From the broker: the computer's device key, in hex.
+    pub key: Option<String>,
+    /// From the broker: the tailnet address this computer last answered at, so a card saved
+    /// by that address can show the broker's online state.
+    pub tailnet: Option<std::net::SocketAddr>,
 }
 
 impl Peer {
@@ -188,9 +227,73 @@ impl Peer {
             Some((h, port)) if !h.contains(':') && port.parse::<u16>().is_ok() => h,
             _ => t,
         };
+        if let Ok(id) = t.parse::<peet_core::HostId>() {
+            return self.broker_id == Some(id);
+        }
+        let key = t.split('@').next().unwrap_or(t);
         self.target == host
-            || self.dns_name.eq_ignore_ascii_case(host)
+            || (!self.dns_name.is_empty() && self.dns_name.eq_ignore_ascii_case(host))
             || self.name.eq_ignore_ascii_case(host)
+            || self
+                .key
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            || self.tailnet.is_some_and(|addr| {
+                // The port matters: two hosts can share a machine.
+                let port = t
+                    .strip_prefix(host)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(peet_proto::DEFAULT_PORT);
+                addr.ip().to_string() == host && addr.port() == port
+            })
+    }
+}
+
+/// The best match for `target` among `peers`: an online one if any.
+pub fn find_peer<'a>(peers: &'a [Peer], target: &str) -> Option<&'a Peer> {
+    peers
+        .iter()
+        .find(|p| p.online && p.matches(target))
+        .or_else(|| peers.iter().find(|p| p.matches(target)))
+}
+
+/// Known computers as the broker reports them, and why it could not be asked.
+async fn broker_peers() -> (Vec<Peer>, Option<String>) {
+    let Some(broker) = peet_core::ClientConfig::load_or_warn().broker else {
+        return (Vec::new(), None);
+    };
+    let known = peet_core::KnownHosts::load();
+    let hosts: Vec<(peet_core::KnownHost, peet_core::PublicKey)> = known
+        .hosts()
+        .iter()
+        .filter_map(|h| Some((h.clone(), h.public_key()?)))
+        .collect();
+    if hosts.is_empty() {
+        return (Vec::new(), None);
+    }
+    let keys: Vec<peet_core::PublicKey> = hosts.iter().map(|(_, k)| *k).collect();
+    match peet_core::lookup_hosts(&broker, &peet_core::client_key(), &keys).await {
+        Ok(answers) => (
+            hosts
+                .iter()
+                .zip(answers)
+                .filter_map(|((host, _), answer)| {
+                    let info = answer.ok()?;
+                    Some(Peer {
+                        name: info.name,
+                        target: info.id.to_string(),
+                        online: info.online,
+                        broker_id: Some(info.id),
+                        key: Some(host.key.clone()),
+                        tailnet: host.tailnet,
+                        ..Peer::default()
+                    })
+                })
+                .collect(),
+            None,
+        ),
+        Err(err) => (Vec::new(), Some(err.to_string())),
     }
 }
 
@@ -203,6 +306,10 @@ pub struct Discovery {
     pub self_name: String,
     pub error: Option<String>,
     pub ever_loaded: bool,
+    /// Known computers the broker knows, with its online state.
+    pub broker_peers: Vec<Peer>,
+    /// Why the broker could not be asked.
+    pub broker_error: Option<String>,
 }
 
 /// Starts a thread that refreshes the device list every few seconds. It stops on its own when
@@ -226,11 +333,20 @@ pub fn start_discovery() -> Arc<Mutex<Discovery>> {
                 }
             };
             let api = peet_tailscale::LocalApi::new();
+            let mut tick: u32 = 0;
             while let Some(shared) = weak.upgrade() {
                 let result = runtime.block_on(api.status());
+                let broker = tick
+                    .is_multiple_of(BROKER_EVERY)
+                    .then(|| runtime.block_on(broker_peers()));
+                tick = tick.wrapping_add(1);
                 {
                     let mut d = shared.lock().expect("discovery poisoned");
                     d.ever_loaded = true;
+                    if let Some((peers, error)) = broker {
+                        d.broker_peers = peers;
+                        d.broker_error = error;
+                    }
                     match result {
                         Ok(status) if status.is_running() => {
                             d.self_name.clone_from(&status.self_node.host_name);
@@ -241,6 +357,7 @@ pub fn start_discovery() -> Arc<Mutex<Discovery>> {
                                 target: ip.to_string(),
                                 os: me.os.clone(),
                                 online: true,
+                                ..Peer::default()
                             });
                             d.peers = status
                                 .peers_sorted()
@@ -252,6 +369,7 @@ pub fn start_discovery() -> Arc<Mutex<Discovery>> {
                                         target: p.primary_ip()?.to_string(),
                                         os: p.os.clone(),
                                         online: p.online,
+                                        ..Peer::default()
                                     })
                                 })
                                 .collect();
@@ -280,7 +398,7 @@ pub fn start_discovery() -> Arc<Mutex<Discovery>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Peer, Saved, ViewerConfig};
+    use super::{find_peer, Peer, Saved, ViewerConfig};
 
     fn saved(target: &str) -> Saved {
         Saved {
@@ -327,6 +445,30 @@ mod tests {
     }
 
     #[test]
+    fn ids_are_normalised() {
+        let mut config: ViewerConfig = toml::from_str(
+            r#"
+            [[recents]]
+            target = "535 615 184"
+            name = "studio"
+            [[recents]]
+            target = "535615184"
+            name = "535615184"
+            [names]
+            "535-615-184" = "Studio"
+            "#,
+        )
+        .unwrap();
+        config.normalise();
+        assert_eq!(config.recents.len(), 1);
+        assert_eq!(config.recents[0].target, "535 615 184");
+        assert_eq!(
+            config.names.get("535 615 184").map(String::as_str),
+            Some("Studio")
+        );
+    }
+
+    #[test]
     fn peer_matching() {
         let p = Peer {
             name: "STUDY-PC".into(),
@@ -334,11 +476,46 @@ mod tests {
             target: "100.101.102.103".into(),
             os: "windows".into(),
             online: true,
+            ..Peer::default()
         };
         assert!(p.matches("100.101.102.103"));
         assert!(p.matches("100.101.102.103:7360"));
         assert!(p.matches("Study-PC.example.ts.net"));
         assert!(p.matches("study-pc"));
         assert!(!p.matches("100.101.102.10"));
+        assert!(!p.matches("535 615 184"));
+
+        let key = "b44866f9e59ff21c6544ec10499325e6a368f2e87bb74d4ae3d273ce12197875";
+        let b = Peer {
+            name: "STUDY-PC".into(),
+            target: "535 615 184".into(),
+            broker_id: Some(peet_core::HostId(535_615_184)),
+            key: Some(key.into()),
+            tailnet: Some("100.101.102.103:7735".parse().unwrap()),
+            ..Peer::default()
+        };
+        assert!(b.matches("535615184"));
+        assert!(b.matches("535 615 184"));
+        assert!(b.matches("100.101.102.103:7735"));
+        assert!(b.matches("100.101.102.103"));
+        assert!(!b.matches("100.101.102.103:7745"));
+        assert!(b.matches(&key.to_uppercase()));
+        assert!(!b.matches("123 456 789"));
+        let peers = [
+            p.clone(),
+            Peer {
+                online: true,
+                ..b.clone()
+            },
+        ];
+        let offline = [Peer { online: false, ..p }, Peer { online: true, ..b }];
+        assert_eq!(
+            find_peer(&peers, "100.101.102.103").unwrap().broker_id,
+            None
+        );
+        assert!(find_peer(&offline, "100.101.102.103")
+            .unwrap()
+            .broker_id
+            .is_some());
     }
 }

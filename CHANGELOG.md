@@ -5,6 +5,41 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 
 ## Unreleased
 
+Host and viewer must both be 0.5: the connection protocol changed (version 3), and older viewers
+and hosts are told the versions do not match.
+
+### Added
+
+- Reach computers that are not on your tailnet. A broker you run yourself (`peet-broker`, a
+  Docker image) gives each host a nine-digit ID; type it into the viewer's address box.
+  Connections go directly through NAT when they can (with the router's port mapped by UPnP when
+  it allows) and through the broker's relay when they cannot, encrypted end to end between the
+  two computers either way. Tailscale stays the first choice whenever the host is on the tailnet.
+- The installer asks for the broker URL and an enrolment token (optional, both install modes).
+  `peet-host --set-broker` and `peet broker` set them later.
+- Three ways for a new device to get in off the tailnet, each ending with it on the host's
+  paired list:
+  - connect once over Tailscale;
+  - the host's password (`peet-host --set-password`), checked without it crossing the network,
+    with a lockout after five wrong tries;
+  - "Ask to be let in": a dialog on the host's screen with Accept, Always allow and Deny.
+- The tray shows the host's ID (with Copy), its key's fingerprint, the broker connection, and
+  the paired devices, each with Remove.
+- The viewer remembers each computer's key and refuses one that presents a different key through
+  the broker; a first connection by ID shows the key's fingerprint. Its session bar shows the path
+  ("Tailscale", "Broker · direct", "Broker · relayed").
+- CLI: hosts by ID everywhere, `--via tailscale|broker`, `--password`, `--request-access`,
+  `peet broker`, `peet hosts`, and broker IDs in `peet id`. The MCP server's `host` takes IDs too.
+- Every device has a key (`peet id`), proven in every connection, and a host can admit a device
+  by key (`[allow] devices`).
+
+### Changed
+
+- The viewer, CLI and MCP server keep `client.toml` (the broker) and `known_hosts.toml` in
+  `%LOCALAPPDATA%\PeetConnect`.
+- The binaries are larger (about 16 MB for the host and CLI, 23 MB for the viewer): the second
+  network stack.
+
 ## 0.4.3 - 2026-11-16
 
 ### Fixed

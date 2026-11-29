@@ -1,0 +1,18 @@
+[package]
+name = "peet-broker-api"
+description = "The PeetConnect broker's HTTP API: request and response types, host IDs and request signing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ring.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

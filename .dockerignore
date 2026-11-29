@@ -1,0 +1,6 @@
+# Docker builds (the broker image) need the sources and Cargo.lock only.
+.git
+target
+spikes
+**/*.log
+**/*.h264

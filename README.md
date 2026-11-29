@@ -9,6 +9,10 @@ Fast, lightweight remote desktop built for Tailscale. Rust end to end, MIT licen
 
 - **Tailscale-native.** Hosts are reached by MagicDNS name or 100.x address and authorise viewers
   by their tailnet identity (`whois`), so there is no account, relay or port forwarding.
+- **Off the tailnet too.** A broker you host yourself gives each computer a nine-digit ID. Viewers
+  connect by ID from anywhere, directly through NAT when they can and through the broker's relay
+  when they cannot, still encrypted end to end. A new device pairs over Tailscale once, with the
+  host's password, or by someone at the host clicking Accept.
 - **Low latency.** DXGI capture, hardware H.264 (Media Foundation), QUIC transport, DXVA decode
   straight into a DirectComposition surface. Several monitors at once, laid out as on the host.
 - **Agent-friendly.** A headless CLI and an MCP server let an LLM agent see and drive a machine
@@ -25,13 +29,16 @@ See [docs/PLAN.md](docs/PLAN.md) for architecture, decisions and milestones.
 | `crates/peet-proto` | Wire protocol types and framing. No platform code. |
 | `crates/peet-tailscale` | Client for the local tailscaled API: peer discovery and `whois` identity. |
 | `crates/peet-capture` | Screen capture: DXGI Desktop Duplication with GDI fallback (Windows). |
-| `crates/peet-transport` | QUIC (quinn) endpoints, self-signed TLS, tagged framed streams. |
-| `crates/peet-core` | Client core: connect, handshake, control, video events, screenshots. Shared by viewer, CLI and (later) MCP. |
+| `crates/peet-transport` | QUIC over two stacks: quinn on the tailnet, iroh off it (NAT traversal and relay). Device keys, TLS from them, the broker directory client, the SPAKE2 password exchange, tagged framed streams. |
+| `crates/peet-core` | Client core: choosing a path (Tailscale or broker), connect, handshake and pairing, control, video events, screenshots; `client.toml` and the known hosts. Shared by viewer, CLI and MCP. |
+| `crates/peet-broker-api` | The broker's directory API: wire types, nine-digit host IDs, request signing. |
+| `crates/peet-update` | The signed update check and installer launch the tray and `peet update` use. |
 | `crates/peet-codec` | H.264 encode (Media Foundation hardware/software; openh264 behind an off-by-default feature for benchmarks) and decode (Media Foundation + DXVA), GPU colour conversion. |
 | `crates/peet-control` | Local control API of a running host: JSON lines over the `\\.\pipe\peetconnect-host` named pipe (status, sessions, notices; disconnect, pause, shutdown). |
 | `crates/peet-input` | Synthesises mouse and keyboard input with `SendInput`; layout-independent key table. |
 | `bins/peet` | Command line, and the `mcp` subcommand: an MCP server exposing hosts as agent tools. |
 | `bins/peet-bench` | Capture and encode benchmarks. |
+| `bins/peet-broker` | The broker: iroh relay plus directory, one Linux process in a Docker image. See [its README](bins/peet-broker/README.md). |
 | `bins/peet-host` | Host: serves monitors to authorised tailnet viewers; injects input; runs as a console process or a LocalSystem service. |
 | `bins/peet-tray` | Notification-area app for the host: status icon, connected viewers, connect/disconnect notifications, disconnect, pause, start/stop host, start with Windows. |
 | `bins/peet-viewer` | GPUI viewer: home screen with tailnet devices, favourites and recents; `--connect <host>` for a direct session; `--loopback` test rig. |
@@ -74,7 +81,9 @@ cargo run --release -p peet-host -- --allow-user you@example.com
 
 Authorisation is the tailnet identity reported by tailscaled's `whois` for the connecting
 address, matched against `--allow-user`, `--allow-tag`, `--allow-node` or `--allow-any-tailnet`
-(plus an optional `--pin`). Non-tailnet addresses are rejected before the handshake. A config
+(plus an optional `--pin`). `--allow-device <key>` admits one device by the key `peet id`
+prints, which every viewer proves in the TLS handshake. Anything else from a non-tailnet address
+is rejected. A config
 file (`%APPDATA%\PeetConnect\host.toml`, see `bins/peet-host/src/config.rs`) holds the same
 settings. Allow `peet-host.exe` through Windows Firewall when prompted.
 
@@ -104,6 +113,42 @@ what is happening and offers to cancel; the viewer reconnects on its own with ba
 to the monitor you were watching. A host that never answered or rejected you is reported back on
 the home screen in plain words.
 
+### Off the tailnet: the broker
+
+A broker lets a viewer reach a host that is not on its tailnet, by the host's nine-digit ID.
+You run it yourself ([bins/peet-broker](bins/peet-broker/README.md); a small Docker container
+behind any HTTPS reverse proxy) and hand out enrolment tokens. Each device registers with a token
+once; after that it is known by its key.
+
+The installer asks for the broker URL and a token (both optional). By hand:
+
+```
+peet-host --set-broker https://broker.example.net --broker-token pbt_...   # the host (add --for-service for the service)
+peet-host --set-password                                                    # optional: let devices pair with a password
+peet broker --url https://broker.example.net --token pbt_...                # the viewer, CLI and MCP server
+```
+
+The host registers when it starts, keeps its router port mapped with UPnP when the router allows
+it, and shows its ID in the tray (with a Copy item) along with its key's fingerprint. In the
+viewer, type the ID into the address box. Tailscale stays the first choice: a computer you have
+reached over Tailscale is tried that way first (3 s), and through the broker otherwise. The
+session bar says which path is in use ("Tailscale", "Broker · direct", "Broker · relayed").
+
+A device the host does not know yet has three ways in, and each ends with it on the host's paired
+list (tray: Paired devices, where it can be removed):
+
+- **Tailscale.** Connect once over the tailnet; the host pairs the device as it connects.
+- **Password.** The viewer shows a password box. The password never crosses the network (SPAKE2,
+  bound to the connection), and five wrong tries lock that device out for 10 minutes.
+- **Accept.** "Ask to be let in" puts a dialog on the host's screen (Accept, Always allow, Deny;
+  60 s). Only while the tray is running and the screen is unlocked.
+
+The viewer remembers each host's key (`%LOCALAPPDATA%\PeetConnect\known_hosts.toml`) and refuses
+a host that presents a different one through the broker. The first connection to a computer by ID
+shows its key's fingerprint, to compare with the host's tray. The CLI takes IDs everywhere, plus
+`--via tailscale|broker` to force a path; `peet hosts` lists known computers and whether the
+broker says they are online.
+
 The CLI drives input headlessly, which is how an agent clicks and types without a window:
 
 ```
@@ -130,10 +175,12 @@ cargo run --release -p peet -- mcp
 ```
 
 Register it with an MCP client by pointing the client at the `peet` binary with the `mcp`
-argument. The tools are `peet_peers`, `peet_monitors`, `peet_screenshot` (returns a PNG image),
-`peet_move`, `peet_click`, `peet_scroll`, `peet_type`, `peet_key`, `peet_clipboard_get` and
-`peet_clipboard_set`. Each takes the target `host` (and an optional `pin`); coordinates are
-monitor-relative unless `absolute` is set. For a newline, send `peet_key` with `enter` rather
+argument. The tools are `peet_peers`, `peet_monitors`, `peet_windows`, `peet_focus_window`,
+`peet_resize_window`, `peet_screenshot` (returns a PNG image), `peet_move`, `peet_click`,
+`peet_scroll`, `peet_type`, `peet_key`, `peet_clipboard_get` and `peet_clipboard_set`. Each takes
+the target `host` (a tailnet name or address, a broker ID or a device key) and an optional `pin`;
+coordinates are monitor-relative unless `absolute` is set. A device the host does not know yet
+has to pair first (with the viewer, or `peet --password`). For a newline, send `peet_key` with `enter` rather
 than a `\n` in `peet_type`.
 
 ### Tray app

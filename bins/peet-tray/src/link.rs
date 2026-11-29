@@ -18,6 +18,8 @@ pub struct Shared {
     pub status: Option<HostStatus>,
     /// Notices not yet shown.
     pub notices: Vec<Notice>,
+    /// Access requests and their ends, not yet handled by the UI thread.
+    pub access: Vec<Notice>,
     /// The updater's state (written by the updater thread).
     pub update: peet_update::Status,
     /// Updater notifications not yet shown: title and text.
@@ -76,14 +78,30 @@ async fn session(
 ) {
     let (reader, mut writer) = tokio::io::split(pipe);
     let mut reader = BufReader::new(reader);
+    // Whether we told the host we take access requests.
+    let mut answering = false;
     loop {
         tokio::select! {
             message = peet_control::read_message::<_, HostMessage>(&mut reader) => {
                 let Ok(Some(message)) = message else { return };
+                // The tray can ask the person at the screen, so it takes access requests, but
+                // only from a host that offers the prompt: a host from before 0.5 never does,
+                // and drops a client that sends a request it does not know.
+                if let HostMessage::Status(status) = &message {
+                    if status.accept_prompt && !answering {
+                        answering = true;
+                        if peet_control::write_message(&mut writer, &Request::AnswerAccessRequests).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 {
                     let mut shared = shared.lock().expect("shared poisoned");
                     match message {
                         HostMessage::Status(status) => shared.status = Some(status),
+                        HostMessage::Notice(
+                            notice @ (Notice::AccessRequest { .. } | Notice::AccessRequestEnded { .. }),
+                        ) => shared.access.push(notice),
                         HostMessage::Notice(notice) => shared.notices.push(notice),
                     }
                 }

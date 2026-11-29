@@ -30,18 +30,18 @@ use windows::Win32::System::Registry::{
 
 use crate::link::Shared;
 
-const FIRST_CHECK: Duration = Duration::from_secs(2 * 60);
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const FIRST_CHECK: Duration = Duration::from_mins(2);
+const CHECK_INTERVAL: Duration = Duration::from_hours(6);
 /// Spread checks over an extra hour so machines do not all ask at once.
 const CHECK_JITTER_SECS: u64 = 60 * 60;
 /// How often a downloaded update looks for a moment when nothing is in use.
-const IDLE_POLL: Duration = Duration::from_secs(10 * 60);
+const IDLE_POLL: Duration = Duration::from_mins(10);
 /// After this long waiting, say what is in the way.
 const NAG_AFTER_SECS: u64 = 3 * 24 * 60 * 60;
 /// Failures are quiet until they have lasted this long.
 const FAILURE_NOTICE_AFTER_SECS: u64 = 24 * 60 * 60;
 /// An installer that has not closed us by then has failed.
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const INSTALL_TIMEOUT: Duration = Duration::from_mins(10);
 /// How often the per-machine tray rereads the service's state file.
 const MACHINE_POLL: Duration = Duration::from_secs(20);
 
@@ -380,7 +380,7 @@ fn read_machine_state(path: &Path) -> Option<Status> {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .unwrap_or(Duration::MAX);
-        if age > Duration::from_secs(10 * 60) {
+        if age > Duration::from_mins(10) {
             return None;
         }
     }

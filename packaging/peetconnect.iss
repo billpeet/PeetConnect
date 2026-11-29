@@ -12,6 +12,8 @@
 ;                             (so a sign-in entry the user removed stays removed)
 ;   /ALLOWUSERS=a@b.c,d@e.f   silent service install: Tailscale logins to allow
 ;   /PIN=1234                 silent service install: optional PIN
+;   /BROKERURL=https://...    silent install: the broker for reaching computers off the tailnet
+;   /BROKERTOKEN=pbt_...      silent install: its enrolment token
 
 #ifndef AppVersion
   #error Build with cargo xtask dist (AppVersion is not defined)
@@ -95,6 +97,7 @@ const
 
 var
   AccessPage: TInputQueryWizardPage;
+  BrokerPage: TInputQueryWizardPage;
   TrayWasRunning: Boolean;
   ServiceWasRunning: Boolean;
 
@@ -234,6 +237,82 @@ begin
     RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', Kept);
 end;
 
+{ ---- Broker ---- }
+
+function BrokerUrl: String;
+begin
+  if WizardSilent then
+    Result := Trim(ExpandConstant('{param:BROKERURL}'))
+  else
+    Result := Trim(BrokerPage.Values[0]);
+end;
+
+function BrokerToken: String;
+begin
+  if WizardSilent then
+    Result := Trim(ExpandConstant('{param:BROKERTOKEN}'))
+  else
+    Result := Trim(BrokerPage.Values[1]);
+end;
+
+function ShouldConfigureBroker: Boolean;
+begin
+  Result := (BrokerUrl <> '') and not IsUpdate;
+end;
+
+{ The host's half: the [broker] table of host.toml, edited in place by peet-host. }
+function HostBrokerFlags(SetFlag: String): String;
+begin
+  Result := SetFlag + ' ' + AddQuotes(BrokerUrl);
+  if BrokerToken <> '' then
+    Result := Result + ' --broker-token ' + AddQuotes(BrokerToken);
+end;
+
+{ The service's host.toml in %ProgramData%. }
+procedure SetServiceBroker;
+var
+  Code: Integer;
+begin
+  Log('Setting the broker in the service configuration');
+  if not Exec(ExpandConstant('{app}\peet-host.exe'), HostBrokerFlags('--set-broker') + ' --for-service',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Log(Format('peet-host --set-broker --for-service failed (exit code %d)', [Code]));
+end;
+
+{ The console host the tray starts, and the viewer, CLI and MCP server. Per user, or in a
+  per-machine install the client side for every user (the host side then belongs to the
+  service, or to the installing user's console host). }
+procedure ConfigureBroker(ServiceHandled: Boolean);
+var
+  Code: Integer;
+  ClientFlags: String;
+begin
+  if not ServiceHandled then
+  begin
+    Log('Setting the broker in this user''s host configuration');
+    if not ExecAsOriginalUser(ExpandConstant('{app}\peet-host.exe'), HostBrokerFlags('--set-broker'),
+        '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      Log(Format('peet-host --set-broker failed (exit code %d)', [Code]));
+  end;
+  ClientFlags := 'broker --url ' + AddQuotes(BrokerUrl);
+  if BrokerToken <> '' then
+    ClientFlags := ClientFlags + ' --token ' + AddQuotes(BrokerToken);
+  if IsAdminInstallMode then
+  begin
+    Log('Setting the broker for every user''s viewer');
+    if not Exec(ExpandConstant('{app}\peet.exe'), ClientFlags + ' --machine', '', SW_HIDE,
+        ewWaitUntilTerminated, Code) or (Code <> 0) then
+      Log(Format('peet broker --machine failed (exit code %d)', [Code]));
+  end
+  else
+  begin
+    Log('Setting the broker for this user''s viewer');
+    if not ExecAsOriginalUser(ExpandConstant('{app}\peet.exe'), ClientFlags + ' --no-register', '',
+        SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      Log(Format('peet broker failed (exit code %d)', [Code]));
+  end;
+end;
+
 { ---- Service ---- }
 
 function AllowFlags: String;
@@ -269,10 +348,17 @@ procedure InstallService;
 var
   Params: String;
   Code: Integer;
+  NewConfig: Boolean;
 begin
   Params := '--install';
-  if not FileExists(ServiceConfigPath) then
+  { --install writes its flags only into a new file; an existing one is edited afterwards. }
+  NewConfig := not FileExists(ServiceConfigPath);
+  if NewConfig then
+  begin
     Params := Params + AllowFlags;
+    if ShouldConfigureBroker then
+      Params := Params + ' ' + HostBrokerFlags('--broker-url');
+  end;
   Log('Installing the service');
   if not Exec(ExpandConstant('{app}\peet-host.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
   begin
@@ -282,6 +368,8 @@ begin
         'you can retry later from an administrator prompt with: peet-host --install', mbError, MB_OK);
     exit;
   end;
+  if ShouldConfigureBroker and not NewConfig then
+    SetServiceBroker;
   StartService;
 end;
 
@@ -339,12 +427,22 @@ begin
     ExpandConstant('{commonappdata}') + '\PeetConnect\host.toml (tray menu: Open configuration).');
   AccessPage.Add('Tailscale logins, comma-separated (e.g. you@example.com):', False);
   AccessPage.Add('PIN (optional; viewers enter it in addition to their Tailscale identity):', True);
+
+  BrokerPage := CreateInputQueryPage(AccessPage.ID,
+    'Reach computers off the tailnet', 'Optional: connect through a PeetConnect broker.',
+    'A broker lets computers that are not on your tailnet reach each other by a nine-digit ID. ' +
+    'Leave this empty to use Tailscale only; you can add a broker later with "peet broker --url". ' +
+    'The token comes from whoever runs the broker, and is needed only the first time each ' +
+    'device registers.');
+  BrokerPage.Add('Broker URL (e.g. https://broker.example.net):', False);
+  BrokerPage.Add('Enrolment token:', True);
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  Result := (PageID = AccessPage.ID) and
-    (not WizardIsTaskSelected('service') or FileExists(ServiceConfigPath));
+  Result := ((PageID = AccessPage.ID) and
+    (not WizardIsTaskSelected('service') or FileExists(ServiceConfigPath))) or
+    ((PageID = BrokerPage.ID) and IsUpdate);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -354,6 +452,20 @@ begin
   begin
     MsgBox('Enter at least one Tailscale login, or go back and untick the service.', mbError, MB_OK);
     Result := False;
+  end;
+  if CurPageID = BrokerPage.ID then
+  begin
+    if (BrokerUrl <> '') and (Pos('https://', Lowercase(BrokerUrl)) <> 1) and
+        (Pos('http://', Lowercase(BrokerUrl)) <> 1) then
+    begin
+      MsgBox('The broker URL starts with https://', mbError, MB_OK);
+      Result := False;
+    end
+    else if (BrokerUrl = '') and (BrokerToken <> '') then
+    begin
+      MsgBox('Enter the broker URL too, or clear the token.', mbError, MB_OK);
+      Result := False;
+    end;
   end;
 end;
 
@@ -378,12 +490,16 @@ begin
   begin
     if ServiceExists then
     begin
+      if ShouldConfigureBroker then
+        SetServiceBroker;
       if ServiceWasRunning or (WizardIsTaskSelected('service') and not IsUpdate) then
         StartService;
     end
     else if WizardIsTaskSelected('service') and not IsUpdate then
       InstallService;
   end;
+  if ShouldConfigureBroker then
+    ConfigureBroker(IsAdminInstallMode and ServiceExists);
 end;
 
 { ---- Uninstall ---- }

@@ -1,11 +1,12 @@
 //! `peet`: the PeetConnect command line.
 //!
 //! Tailscale discovery and identity, plus headless session commands built on `peet-core`:
-//! list a host's monitors and take screenshots without a GUI. Input and the full agent
-//! surface arrive in milestone 5.
+//! list a host's monitors and windows, take screenshots, send input, and serve all of it to an
+//! agent over MCP. Hosts are named by tailnet address, nine-digit broker ID or device key.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -24,6 +25,33 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Use this broker (`https://...`) instead of the one in client.toml.
+    #[arg(long, global = true)]
+    broker: Option<String>,
+
+    /// Through the broker, send everything through its relay, never directly. Testing aid.
+    #[arg(long, global = true)]
+    relay_only: bool,
+
+    /// How to reach hosts: `auto` (Tailscale when the host is on the tailnet and answers
+    /// within 3 s, otherwise the broker), `tailscale` or `broker`.
+    #[arg(long, global = true, default_value = "auto")]
+    via: peet_core::Via,
+
+    /// The host's password, to pair this device with a host off the tailnet that does not
+    /// know it yet.
+    #[arg(long, global = true, env = "PEET_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+
+    /// If the host does not know this device, ask someone there to accept, and wait.
+    #[arg(long, global = true)]
+    request_access: bool,
+
+    /// Present the device key in this file (created if missing) instead of this user's
+    /// client key. Testing aid.
+    #[arg(long, global = true)]
+    key: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -38,6 +66,14 @@ enum Command {
     },
     /// Show this device's Tailscale identity.
     Whoami,
+    /// Show PeetConnect device keys: this user's client key and the key (and broker ID) of any
+    /// host on this machine, or, given a host, the key and ID that host presents.
+    Id {
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
+        host: Option<String>,
+        #[arg(long)]
+        pin: Option<String>,
+    },
     /// Resolve a tailnet address to its node and user.
     Whois {
         /// Tailscale IP of the peer, e.g. 100.101.102.103.
@@ -45,21 +81,21 @@ enum Command {
     },
     /// List the monitors of a PeetConnect host.
     Monitors {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         #[arg(long)]
         pin: Option<String>,
     },
     /// List the windows of a PeetConnect host that can be captured on their own.
     Windows {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         #[arg(long)]
         pin: Option<String>,
     },
     /// Restore a host window if minimised and bring it to the front, so input reaches it.
     Focus {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         /// Window ID (see `windows`, decimal or 0x hex) or a unique title substring.
         window: String,
@@ -68,7 +104,7 @@ enum Command {
     },
     /// Resize a host window's visible area, keeping its top-left corner.
     Resize {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         /// Window ID (see `windows`, decimal or 0x hex) or a unique title substring.
         window: String,
@@ -79,7 +115,7 @@ enum Command {
     },
     /// Capture a monitor or a single window of a PeetConnect host to a PNG file.
     Screenshot {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         /// Monitor ID (see `monitors`); default is the primary.
         #[arg(long, conflicts_with = "window")]
@@ -99,7 +135,7 @@ enum Command {
     },
     /// Move the pointer. X and Y are monitor-relative pixels unless --absolute is given.
     Move {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         x: i32,
         y: i32,
@@ -114,7 +150,7 @@ enum Command {
     },
     /// Click a mouse button, optionally moving to X Y first.
     Click {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         /// Monitor-relative X (requires Y). Omit to click at the current position.
         x: Option<i32>,
@@ -134,7 +170,7 @@ enum Command {
     },
     /// Scroll the wheel. Positive dy scrolls up, positive dx scrolls right (notches).
     Scroll {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         dy: i32,
@@ -145,7 +181,7 @@ enum Command {
     },
     /// Type Unicode text on the host.
     Type {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         /// Text to type.
         text: String,
@@ -154,7 +190,7 @@ enum Command {
     },
     /// Read or write the host clipboard. With --set, writes it; otherwise reads it.
     Clipboard {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         /// Text to write to the host clipboard. Omit to read it instead.
         #[arg(long)]
@@ -164,7 +200,7 @@ enum Command {
     },
     /// Press a key chord such as `enter`, `ctrl+c` or `ctrl+alt+delete`.
     Key {
-        /// Host name, MagicDNS name or IP, with optional :port.
+        /// Host: a tailnet name or IP (optional :port), a broker ID, or a device key.
         host: String,
         /// Key chord: names joined with `+` (see docs for the key list).
         chord: String,
@@ -173,6 +209,29 @@ enum Command {
     },
     /// Run a Model Context Protocol server on stdio so an agent can drive hosts as tools.
     Mcp,
+    /// Show or change the broker this device reaches computers off the tailnet through, and
+    /// register this device with it.
+    Broker {
+        /// Set the broker's URL (written to this user's client.toml).
+        #[arg(long)]
+        url: Option<String>,
+        /// Set the enrolment token this device registers with (needed once).
+        #[arg(long)]
+        token: Option<String>,
+        /// Remove the broker from this user's client.toml.
+        #[arg(long, conflicts_with_all = ["url", "token"])]
+        clear: bool,
+        /// Change the machine-wide client.toml in %ProgramData%, the default for every user
+        /// (needs an elevated prompt). Does not register.
+        #[arg(long)]
+        machine: bool,
+        /// Only write the settings; register on first use instead.
+        #[arg(long)]
+        no_register: bool,
+    },
+    /// List the computers this device has connected to, with their keys and broker IDs, and
+    /// whether the broker says each is online.
+    Hosts,
     /// Check for a newer PeetConnect release and install it now.
     Update {
         /// Only report whether an update is available.
@@ -215,6 +274,29 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let key = match &cli.key {
+        Some(path) => Some(std::sync::Arc::new(
+            peet_core::DeviceKey::load_or_create(path)
+                .with_context(|| format!("loading the key in {}", path.display()))?
+                .0,
+        )),
+        None => None,
+    };
+    let _ = CONNECT.set(ConnectFlags {
+        broker: cli.broker.clone(),
+        relay_only: cli.relay_only,
+        via: cli.via,
+        password: cli.password.clone(),
+        request_access: cli.request_access,
+        key,
+    });
+    let result = run(cli).await;
+    // Let sessions dropped on the way out close their endpoints cleanly.
+    peet_core::finish_closing().await;
+    result
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let api = LocalApi::new();
 
     match cli.command {
@@ -594,6 +676,104 @@ async fn main() -> Result<()> {
             let json = cli.json;
             tokio::task::spawn_blocking(move || update::run(check, json)).await??;
         }
+        Command::Id {
+            host: Some(host),
+            pin,
+        } => {
+            let session = open_session(&host, pin).await?;
+            let info = session.info().clone();
+            session.close("done");
+            let key = info.host_key;
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "host": info.host_name,
+                    "key": key.map(|k| k.to_string()),
+                    "fingerprint": key.map(|k| k.fingerprint()),
+                    "broker_id": info.broker_id.map(|id| id.to_string()),
+                    "path": info.path.to_string(),
+                    "first_contact": info.first_contact,
+                }))?;
+            } else {
+                match key {
+                    Some(k) => println!(
+                        "{}  {k}  ({})  via {}",
+                        info.host_name,
+                        k.fingerprint(),
+                        info.path
+                    ),
+                    None => println!(
+                        "{} presents no device key (built before 0.5)",
+                        info.host_name
+                    ),
+                }
+                if let Some(id) = info.broker_id {
+                    println!("broker ID {id}");
+                }
+                if info.first_contact {
+                    println!("first contact through the broker: check that key on the host");
+                }
+            }
+        }
+        Command::Id { host: None, .. } => {
+            let (client, client_path, created) = peet_core::load_client_key()?;
+            let hosts: Vec<(&str, std::path::PathBuf, peet_core::PublicKey)> = [
+                ("service", peet_core::identity::host_key_path(true)),
+                ("console", peet_core::identity::host_key_path(false)),
+            ]
+            .into_iter()
+            .filter_map(|(mode, path)| {
+                let public = peet_core::identity::public_path(&path?);
+                let key = peet_core::identity::read_public(&public).ok()?;
+                Some((mode, public, key))
+            })
+            .collect();
+            let client = client.public();
+            if cli.json {
+                print_json(&serde_json::json!({
+                    "client": {
+                        "key": client.to_string(),
+                        "fingerprint": client.fingerprint(),
+                        "path": client_path,
+                        "created": created,
+                    },
+                    "host_id": running_host_id().await.map(|id| id.to_string()),
+                    "hosts": hosts.iter().map(|(mode, path, key)| serde_json::json!({
+                        "mode": mode,
+                        "key": key.to_string(),
+                        "fingerprint": key.fingerprint(),
+                        "path": path,
+                    })).collect::<Vec<_>>(),
+                }))?;
+            } else {
+                println!("client key   {client}  ({})", client.fingerprint());
+                println!(
+                    "             {}{}",
+                    client_path.display(),
+                    if created { "  (just created)" } else { "" }
+                );
+                for (mode, path, key) in &hosts {
+                    println!("host key     {key}  ({})", key.fingerprint());
+                    println!("             {} ({mode} host)", path.display());
+                }
+                if hosts.is_empty() {
+                    println!("host key     none: no host has run on this machine yet");
+                }
+                if let Some(id) = running_host_id().await {
+                    println!("host ID      {id}  (the running host, from the broker)");
+                }
+            }
+        }
+        Command::Broker {
+            url,
+            token,
+            clear,
+            machine,
+            no_register,
+        } => {
+            let register = !(machine || no_register);
+            broker_command(url, token, clear, machine, register, cli.json).await?;
+        }
+        Command::Hosts => hosts_command(cli.json).await?,
         Command::Version => {
             if cli.json {
                 print_json(&serde_json::json!({
@@ -646,19 +826,266 @@ pub(crate) fn virtual_point(
     Ok((target.bounds.x + x, target.bounds.y + y))
 }
 
+/// Global flags that shape every connection this process makes.
+#[derive(Debug)]
+struct ConnectFlags {
+    broker: Option<String>,
+    relay_only: bool,
+    via: peet_core::Via,
+    password: Option<String>,
+    request_access: bool,
+    key: Option<std::sync::Arc<peet_core::DeviceKey>>,
+}
+
+static CONNECT: OnceLock<ConnectFlags> = OnceLock::new();
+
+/// Applies the global connection flags (`--broker`, `--via`, `--relay-only`, `--password`,
+/// `--request-access`, `--key`) to connection options.
+pub(crate) fn with_flags(mut opts: ConnectOptions) -> ConnectOptions {
+    if let Some(flags) = CONNECT.get() {
+        if let Some(url) = &flags.broker {
+            opts.broker = Some(peet_core::BrokerConfig {
+                url: url.clone(),
+                token: opts.broker.take().and_then(|b| b.token),
+            });
+        }
+        opts.relay_only = flags.relay_only;
+        opts.via = flags.via;
+        opts.password.clone_from(&flags.password);
+        opts.request_access = flags.request_access;
+        if flags.key.is_some() {
+            opts.key.clone_from(&flags.key);
+        }
+        opts.on_waiting = Some(peet_core::OnWaiting(std::sync::Arc::new(|host: &str| {
+            eprintln!("Waiting for someone at {host} to accept...");
+        })));
+    }
+    opts
+}
+
 async fn open_session(host: &str, pin: Option<String>) -> Result<Session> {
-    let addr = peet_core::resolve(host).await?;
-    let opts = ConnectOptions {
+    let target = peet_core::resolve(host).await?;
+    let opts = with_flags(ConnectOptions {
         client_name: format!(
             "peet CLI on {}",
             gethostname::gethostname().to_string_lossy()
         ),
         pin,
         ..ConnectOptions::default()
+    });
+    match peet_core::connect(&target, opts).await {
+        Ok(session) => Ok(session),
+        Err(err @ peet_core::ConnectError::AuthRequired { .. }) => Err(anyhow::anyhow!(
+            "{err}: pass --password (or set PEET_PASSWORD), or --request-access"
+        ))
+        .with_context(|| format!("connecting to {host} ({target})")),
+        Err(err) => Err(err).with_context(|| format!("connecting to {host} ({target})")),
+    }
+}
+
+/// The broker this process uses: `--broker`, else client.toml.
+fn effective_broker() -> Result<Option<peet_core::BrokerConfig>> {
+    let configured = peet_core::ClientConfig::load()?.broker;
+    Ok(match CONNECT.get().and_then(|f| f.broker.clone()) {
+        Some(url) => Some(peet_core::BrokerConfig {
+            url,
+            token: configured.and_then(|b| b.token),
+        }),
+        None => configured,
+    })
+}
+
+/// The key this process presents: `--key`, else the client key.
+fn device_key() -> std::sync::Arc<peet_core::DeviceKey> {
+    CONNECT
+        .get()
+        .and_then(|f| f.key.clone())
+        .unwrap_or_else(peet_core::client_key)
+}
+
+#[allow(clippy::fn_params_excessive_bools)] // straight from independent command-line switches
+async fn broker_command(
+    url: Option<String>,
+    token: Option<String>,
+    clear: bool,
+    machine: bool,
+    register: bool,
+    json: bool,
+) -> Result<()> {
+    let path = if machine {
+        peet_core::ClientConfig::machine_path()
+    } else {
+        peet_core::ClientConfig::user_path().context("no local application data folder")?
     };
-    peet_core::connect(addr, opts)
+    if clear || url.is_some() || token.is_some() {
+        let mut config = peet_core::ClientConfig::read(&path)?.unwrap_or_default();
+        if clear {
+            config.broker = None;
+        }
+        if let Some(url) = url {
+            let token = config.broker.take().and_then(|b| b.token);
+            let broker = peet_core::BrokerConfig { url, token };
+            broker.relay()?;
+            config.broker = Some(broker);
+        }
+        if let Some(token) = token {
+            match &mut config.broker {
+                Some(broker) => broker.token = Some(token),
+                None => anyhow::bail!("set the broker's URL first (--url)"),
+            }
+        }
+        config.write(&path)?;
+        // Viewers trust the machine-wide file only when Administrators own it and its folder.
+        let trusted = |p: &std::path::Path| peet_core::config::owned_by_administrators(p);
+        if machine && !(trusted(&path) && path.parent().is_some_and(trusted)) {
+            let _ = std::fs::remove_file(&path);
+            // A folder this user just made would block the elevated run too; remove it if empty.
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            anyhow::bail!(
+                "{} must belong to Administrators, or viewers ignore it: run this from an \
+                 elevated prompt (and if this user created the folder, delete it first)",
+                path.display()
+            );
+        }
+        if !json {
+            println!("wrote {}", path.display());
+        }
+    }
+    let broker = effective_broker()?;
+    let registered = match &broker {
+        Some(broker) if register => Some(peet_core::register(broker, &device_key()).await),
+        _ => None,
+    };
+    if json {
+        print_json(&serde_json::json!({
+            "url": broker.as_ref().map(|b| &b.url),
+            "token_set": broker.as_ref().is_some_and(|b| b.token.is_some()),
+            "registered": registered.as_ref().map(Result::is_ok),
+            "error": registered.as_ref().and_then(|r| r.as_ref().err()).map(ToString::to_string),
+        }))?;
+        return Ok(());
+    }
+    match (&broker, registered) {
+        (None, _) => println!(
+            "no broker: computers off the tailnet cannot be reached by ID (set one with --url)"
+        ),
+        (Some(broker), Some(Ok(()))) => {
+            println!("broker       {}", broker.url);
+            println!("this device  registered");
+        }
+        (Some(broker), Some(Err(err))) => {
+            println!("broker       {}", broker.url);
+            println!("this device  not registered: {err}");
+        }
+        (Some(broker), None) => {
+            println!("broker       {}", broker.url);
+            println!("this device  registers on first use");
+        }
+    }
+    Ok(())
+}
+
+async fn hosts_command(json: bool) -> Result<()> {
+    let known = peet_core::KnownHosts::load();
+    let hosts = known.hosts();
+    let broker = effective_broker()?;
+    let keys: Vec<peet_core::PublicKey> = hosts
+        .iter()
+        .filter_map(peet_core::KnownHost::public_key)
+        .collect();
+    let mut states: std::collections::HashMap<String, Result<peet_core::HostInfo, String>> =
+        std::collections::HashMap::new();
+    let mut broker_error = None;
+    if let Some(broker) = &broker {
+        match peet_core::lookup_hosts(broker, &device_key(), &keys).await {
+            Ok(answers) => {
+                for (key, answer) in keys.iter().zip(answers) {
+                    states.insert(key.to_string(), answer.map_err(|e| e.to_string()));
+                }
+            }
+            Err(err) => broker_error = Some(err.to_string()),
+        }
+    }
+    if json {
+        print_json(&serde_json::json!({
+            "broker": broker.as_ref().map(|b| &b.url),
+            "broker_error": broker_error,
+            "hosts": hosts.iter().map(|h| {
+                let state = states.get(&h.key);
+                serde_json::json!({
+                    "name": h.name,
+                    "key": h.key,
+                    "broker_id": state.and_then(|s| s.as_ref().ok()).map(|i| i.id).or(h.broker_id).map(|id| id.to_string()),
+                    "tailnet": h.tailnet.map(|a| a.to_string()),
+                    "online": state.and_then(|s| s.as_ref().ok()).map(|i| i.online),
+                    "last_unix": h.last_unix,
+                })
+            }).collect::<Vec<_>>(),
+        }))?;
+        return Ok(());
+    }
+    if hosts.is_empty() {
+        println!("no computers yet: connect to one and it is remembered here");
+        return Ok(());
+    }
+    if let Some(err) = &broker_error {
+        println!("broker: {err}");
+    }
+    for host in hosts {
+        let state = states.get(&host.key);
+        let id = state
+            .and_then(|s| s.as_ref().ok())
+            .map(|i| i.id)
+            .or(host.broker_id);
+        let online = match state {
+            Some(Ok(info)) if info.online => "online".to_string(),
+            Some(Ok(_)) => "offline".to_string(),
+            Some(Err(err)) => err.clone(),
+            None => String::new(),
+        };
+        let fingerprint = host
+            .public_key()
+            .map_or_else(String::new, |k| k.fingerprint());
+        println!(
+            "  {:<20} {:<12} {:<22} {:<16} {}",
+            host.name,
+            id.map_or_else(|| "-".to_string(), |id| id.to_string()),
+            host.tailnet
+                .map_or_else(|| "-".to_string(), |a| a.to_string()),
+            fingerprint,
+            online
+        );
+    }
+    Ok(())
+}
+
+/// The broker ID of the host running on this machine, from its control pipe.
+#[cfg(windows)]
+async fn running_host_id() -> Option<peet_core::HostId> {
+    let read = async {
+        let pipe = peet_control::connect().await.ok()?;
+        let mut reader = tokio::io::BufReader::new(pipe);
+        loop {
+            match peet_control::read_message(&mut reader).await.ok()?? {
+                peet_control::HostMessage::Status(status) => {
+                    return status.broker.and_then(|b| b.host_id);
+                }
+                peet_control::HostMessage::Notice(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(1), read)
         .await
-        .with_context(|| format!("connecting to {host} ({addr})"))
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unused_async)] // the same signature as the Windows version, which awaits the pipe
+async fn running_host_id() -> Option<peet_core::HostId> {
+    None
 }
 
 pub(crate) async fn fetch_status(api: &LocalApi) -> Result<Status> {

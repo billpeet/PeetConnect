@@ -61,6 +61,16 @@ could swap the installer between verification and launch, and the service would 
   - Per-machine only: install the unattended-access service. This adds a page for the first
     allowed user (pre-filled from `tailscale status --json`) and an optional PIN, and writes
     `%ProgramData%\PeetConnect\host.toml`.
+- **Broker page (0.5):** "Reach computers off the tailnet", in both modes and skipped on
+  updates: the broker URL and an enrolment token, both optional. Per-user, it runs
+  `peet-host --set-broker` and `peet broker --no-register` as the installing user, which edit
+  `%APPDATA%\PeetConnect\host.toml` and `%LOCALAPPDATA%\PeetConnect\client.toml`. Per-machine,
+  the host side goes into the service's `%ProgramData%` host.toml (through `--install` flags for a
+  new file, `--set-broker --for-service` otherwise) or, without the service, the installing
+  user's console-host file; the client side goes into `%ProgramData%\PeetConnect\client.toml`
+  (`peet broker --machine`), which every user's viewer falls back to. That file is readable by
+  all users, token included: an enrolment token only lets a device register. Silent installs
+  take `/BROKERURL=` and `/BROKERTOKEN=`.
 - **Running processes:** the installer posts `WM_CLOSE` to the tray (which stops the console host
   it started) and stops the service before copying files; Restart Manager
   (`CloseApplications=force`) closes anything else, such as an open viewer. Afterwards it
