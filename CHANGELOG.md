@@ -5,6 +5,8 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 
 ## Unreleased
 
+## 0.5.0 - 2026-11-29
+
 Host and viewer must both be 0.5: the connection protocol changed (version 3), and older viewers
 and hosts are told the versions do not match.
 
