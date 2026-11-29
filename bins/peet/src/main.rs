@@ -1083,6 +1083,7 @@ async fn running_host_id() -> Option<peet_core::HostId> {
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::unused_async)] // the same signature as the Windows version, which awaits the pipe
 async fn running_host_id() -> Option<peet_core::HostId> {
     None
 }
