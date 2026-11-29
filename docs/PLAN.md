@@ -734,6 +734,7 @@ stays contained. The MTU setting stays quinn-only; iroh manages its own.
    2026-11-28**, notes below.
 6. Authorisation: `Identity` variants, `paired.toml`, Tailscale pairing, SPAKE2 password with
    lockout, the accept prompt through the pipe and tray, paired-device management. Protocol v3.
+   **Done 2026-11-28**, notes below.
 7. Viewer, CLI and MCP as above.
 8. Installer page for broker URL and token (both install modes), docs, release 0.5.0.
 
@@ -1080,10 +1081,118 @@ What the spike settled:
     by key as well as by ID.
   - The broker could tell the host apart from other refusals with error codes rather than
     status plus text. Not needed yet.
-  - `peet id` does not show the host ID yet (item 7).
+  - `peet id` does not show the host ID yet (item 7). *Item 6: `peet id <host>` prints the
+    broker ID from the hello.*
   - Release peet-host.exe grew from 14.4 MB (item 3) to 17.0 MB. reqwest was in the tree
     but unused until now, so its HTTP client code is new to the binary, and so are igd-next
     and its XML parser. That adds to the `opt-level = "s"` case for 0.5.0.
+
+*Work item 6 (2026-11-28)*: pairing.
+- **Protocol v3.** `ServerHello::Accepted` gains `broker_id`. New: `ServerHello::AuthRequired
+  { host_name, methods, password }` (methods `Password` and `Accept`; `password` carries the
+  Argon2id salt and settings), `ServerHello::Spake`, `ServerHello::SpakeConfirm`, and the viewer's
+  `ClientAuth::{Password, Confirm, RequestAccept}`. New reject reasons, appended so the old
+  indices hold: `Denied`, `NoOneToAccept`, `NoAnswer`, `PasswordIncorrect`, `PasswordLockedOut`.
+  `ClientHello` is unchanged and `Rejected` keeps index 1, so a v2 peer still reads
+  `UnsupportedProtocolVersion` (a test pins the bytes).
+- **Who a peer is.** `auth::Identity` is `Localhost`, `Tailscale { node, user, tags }` or
+  `Device { key, label }`. Over Tailscale the allow-list comes first; then, on either path, a key
+  in `[allow] devices` or in `paired.toml`. An unknown key off the tailnet may pair; over
+  Tailscale it is still `NotAuthorised`. Order in the handshake: version, paused, identity
+  (pairing if needed), PIN, codec. The PIN still applies to every path and every connection.
+- **`paired.toml`** beside host.toml (`%ProgramData%` for the service, locked like host.toml and
+  re-secured by `machine::secure`). Written whole through a temporary file. Entries: key, label,
+  `paired_by` (`tailscale`, `password`, `accept`), `paired_unix`. A file that exists but does not
+  parse is never overwritten: pairing then works in memory until the host stops, with an error
+  in the log.
+- **Tailscale pairing.** While the host has a `[broker]` table, a viewer the tailnet allow-list
+  admits is added to `paired.toml` as it connects (labelled `node (user)`), and the hello tells
+  it the broker ID. Hosts without `[broker]` record nothing.
+- **Password.** `peet-host --set-password` (asked twice without echo at a console, or one line
+  of standard input; at least 8 characters) writes `[broker] password = "argon2id$m=..,t=..,p=..
+  $salt$secret"` with toml_edit, keeping the file's comments; `--clear-password` removes it;
+  `--for-service` edits the `%ProgramData%` file. Argon2id at OWASP's minimum (19 MiB, t=2,
+  p=1); a viewer refuses settings above 256 MiB, t=16, p=8. SPAKE2 is RustCrypto `spake2` 0.4
+  (the 0.5 line is still pre-release); the identities include both device keys. Key
+  confirmation is an HMAC under the SPAKE2 key over a label and 32 bytes of TLS exported keying
+  material (`Connection::channel_binding`, both stacks), so the exchange is bound to the one TLS
+  session. The viewer checks the host's confirmation too, and refuses an `Accepted` that skips
+  it (`ConnectError::HostUnproven`). The stored secret is password-equivalent, which is why it
+  lives only in the protected host.toml.
+- **Lockout.** Five wrong passwords from one key in a sliding 10 minutes lock that key out;
+  twenty from all keys together suspend password pairing for everyone, because new keys cost
+  nothing. That second limit lets a stranger block the password for 10 minutes; the accept
+  prompt and Tailscale pairing still work then. Each wrong password is a tray notice
+  ("wrong password (2 of 5 before a lockout)").
+- **Accept prompt.** `[broker] accept_prompt` (default true). Offered only when a control client
+  has sent `Request::AnswerAccessRequests` and the input desktop is `Default` (not the lock
+  screen or UAC; a console host that cannot open the input desktop counts as locked). One
+  request at a time; a second device gets `Busy`. The host sends `Notice::AccessRequest` to
+  answering clients only and waits 60 s for `Request::AnswerAccess`; it withdraws the request
+  (`AccessRequestEnded`) when the viewer leaves or time runs out. Accept admits the session,
+  Always allow pairs the key, Deny refuses it and refuses that key again without asking for
+  10 minutes. The tray subscribes only after a status with `accept_prompt` set: a 0.4 host drops
+  a client that sends a request it does not know.
+- **Tray.** A task dialog on its own thread (Accept / Always allow / Deny as command links, Deny
+  the default, a countdown in the footer, topmost). It closes itself when the request ends, and
+  closing it by hand is Deny. Task dialogs exist only in Common Controls 6, so `peet-winres`
+  gained `embed_with_icons_and_common_controls`, which embeds a manifest; only the tray uses it.
+  Menu: "Paired devices (n)" lists how new devices get in, then each device ("Remove office-pc
+  (b448 66f9 e59f)", with how it paired); removing asks first, then sends `Request::Unpair`,
+  and the host ends that device's sessions. The single-instance mutex now follows
+  `PEETCONNECT_CONTROL_PIPE`, so a development tray runs beside the installed one.
+- **Control pipe.** `HostStatus` gains `paired`, `password_set` and `accept_prompt`
+  (`serde(default)`).
+- **Client.** `ConnectOptions` gains `password`, `request_access` and `on_waiting`.
+  `ConnectError::AuthRequired { host_name, methods }` when the options give no way in the host
+  offers (the viewer asks and reconnects, like the PIN), and `HostUnproven`. `SessionInfo`
+  gains `broker_id`. The viewer maps the new reject reasons to sentences and does not retry
+  them; its password box and waiting card are item 7. The CLI has global `--password`
+  (`PEET_PASSWORD`), `--request-access` and `--key <file>` (a throwaway device key, for testing).
+- **Linux build.** `peet-host` named `peet_transport` in `config.rs` since item 3 while depending
+  on it only on Windows, which would have failed the Ubuntu CI job. peet-transport and
+  peet-control are now ordinary dependencies; `cargo check` of the workspace for Linux (WSL) is
+  clean with `-D warnings`.
+- **Verified on FUTURA-GPC**, a console host on 7745/7746 with its own pipe, `[allow] users` for
+  my tailnet login, the production broker, a password, and a development tray:
+  - A fresh key directly over the LAN: no password gave `AuthRequired` ("enter its password");
+    a wrong one `PasswordIncorrect`; the right one connected and paired it (`paired_by =
+    "password"`), about 0.7 s for the whole debug-build command; the next connection needed
+    nothing.
+  - Five wrong passwords from one key, then the right one: `PasswordLockedOut`. Another key with
+    the right password paired at once.
+  - The real client key relay-only before any pairing: `AuthRequired`. Then one `peet id` over
+    Tailscale (printed `broker ID 535 615 184`, paired `tailscale`), then relay-only again:
+    connected via relayed, no prompt.
+  - `--request-access` from a fresh key: the dialog appeared over the running apps with a
+    countdown (screenshot taken through the host). Always allow (clicked through UI
+    Automation) admitted and paired it. Deny gave `Denied`, and the same key again was refused
+    in 144 ms without a dialog. A viewer killed while waiting: the host noticed at the idle
+    timeout (about 7 s) and the dialog closed itself.
+  - `unpair` over the pipe removed the client key; relay-only got `AuthRequired` again.
+  - Unit tests: SPAKE2 both ways, wrong password, a different channel binding, verifier text,
+    Argon2id limits; channel bindings equal at both ends on real quinn and iroh connections;
+    v2-compatible reject bytes; `paired.toml` round trip and the unreadable-file case; lockout
+    per key and overall; the host.toml edit keeping comments; control JSON shapes.
+- **Not verified:**
+  - The tray menu's Paired devices submenu and its remove confirmation (the request it sends was
+    tested over the pipe).
+  - The locked-screen rule, and `NoOneToAccept` (both need the screen locked, or a host with no
+    password and no tray).
+  - Ending a live session on unpair.
+  - The service: `--set-password --for-service`, `paired.toml` under `%ProgramData%`, the prompt
+    with the worker as SYSTEM and the tray as the user (needs an administrator).
+  - Anything across two machines (the item 7 exit test).
+- **Open:**
+  - Prompt spam. With the port mapped by UPnP anyone can reach the endpoint directly, and new
+    keys are free, so a stranger can raise one dialog after another (one at a time, each Deny
+    blocking only that key). A global rate limit on prompts, or prompts only for registered
+    devices, may be needed. Default `accept_prompt = true` makes this matter.
+  - Labels of password and accept pairings are the viewer's own `client_name`; only the
+    fingerprint is trustworthy, and the dialog shows it.
+  - A denied key is refused for 10 minutes even if it then knows the password.
+  - Password and PIN overlap. With a password set, the PIN adds little off the tailnet.
+  - Binary size: spake2 0.4 brings curve25519-dalek 4 beside iroh's 5.
 
 Clean-up when M9 lands: remove the `peet-relay-spike` folder on futura (the stack is already down)
 and the "PeetConnect iroh spike" firewall rule on FUTURA-GPC. Revoke the development token if it

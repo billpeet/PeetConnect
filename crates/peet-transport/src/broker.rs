@@ -478,6 +478,7 @@ mod tests {
             let connection = host.accept().await.unwrap().accept().await.unwrap();
             assert_eq!(connection.peer_key(), Some(client_public));
             assert!(matches!(connection.path(), crate::Path::Direct(_)));
+            let binding = connection.channel_binding().unwrap();
             let (kind, mut send, mut recv) = accept_bi(&connection).await.unwrap();
             assert_eq!(kind, StreamKind::Control);
             let msg: ControlMessage = recv.recv().await.unwrap().unwrap();
@@ -486,19 +487,25 @@ mod tests {
             send.finish().unwrap();
             let _ = connection.closed().await;
             host.close().await;
+            binding
         });
         let client = BrokerEndpoint::bind(&client_key, &opts, false)
             .await
             .unwrap();
         let connection = client.connect(host_public, &host_addrs).await.unwrap();
         assert_eq!(connection.peer_key(), Some(host_public));
+        let binding = connection.channel_binding().unwrap();
         let (mut send, mut recv) = open_bi(&connection, StreamKind::Control).await.unwrap();
         send.send(&ControlMessage::Ping { nonce: 3 }).await.unwrap();
         let reply: ControlMessage = recv.recv().await.unwrap().unwrap();
         assert_eq!(reply, ControlMessage::Pong { nonce: 3 });
         assert!(recv.recv::<ControlMessage>().await.unwrap().is_none());
         connection.close(0, b"done");
-        server.await.unwrap();
+        assert_eq!(
+            server.await.unwrap(),
+            binding,
+            "both ends export the same binding"
+        );
         client.close().await;
     }
 

@@ -427,7 +427,11 @@ async fn session_loop(
                 if !ever_connected
                     || matches!(
                         err.downcast_ref::<peet_core::ConnectError>(),
-                        Some(peet_core::ConnectError::Rejected(_))
+                        Some(
+                            peet_core::ConnectError::Rejected(_)
+                                | peet_core::ConnectError::AuthRequired { .. }
+                                | peet_core::ConnectError::HostUnproven
+                        )
                     )
                 {
                     return Err(err);
@@ -687,6 +691,15 @@ pub fn describe_error(err: &anyhow::Error) -> (String, Option<RejectReason>) {
             RejectReason::NoCommonCodec => "no video codec in common with the host",
             RejectReason::UnsupportedProtocolVersion => {
                 "the host runs an incompatible PeetConnect version"
+            }
+            RejectReason::Denied => "someone at the host declined the connection",
+            RejectReason::NoOneToAccept => {
+                "the host does not know this device, and nobody is there to accept it"
+            }
+            RejectReason::NoAnswer => "nobody at the host answered in time",
+            RejectReason::PasswordIncorrect => "wrong password",
+            RejectReason::PasswordLockedOut => {
+                "too many wrong passwords; the host refuses passwords for a while"
             }
         };
         return (text.to_string(), Some(*reason));

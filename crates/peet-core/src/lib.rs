@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use peet_proto::{
-    Capabilities, ClientHello, Codec, ControlMessage, CursorUpdate, EncodedImage, Feature,
-    InputEvent, MonitorInfo, RejectReason, ScreenshotRequest, ScreenshotResult, ServerHello,
-    SessionId, SourceId, StreamKind, VideoFrame, WindowChange, WindowId, WindowInfo, DEFAULT_PORT,
-    PROTOCOL_VERSION,
+    AuthMethod, Capabilities, ClientAuth, ClientHello, Codec, ControlMessage, CursorUpdate,
+    EncodedImage, Feature, InputEvent, MonitorInfo, RejectReason, ScreenshotRequest,
+    ScreenshotResult, ServerHello, SessionId, SourceId, StreamKind, VideoFrame, WindowChange,
+    WindowId, WindowInfo, DEFAULT_PORT, PROTOCOL_VERSION,
 };
+use peet_transport::password::{Confirmation, Exchange};
 use peet_transport::{
     BrokerEndpoint, BrokerOptions, Closed, Connection, EndpointGuard, FramedRecv, FramedSend, Path,
     TransportError,
@@ -24,6 +25,7 @@ use peet_transport::{
 use tokio::sync::{mpsc, oneshot};
 
 pub use peet_proto as proto;
+pub use peet_transport::broker_api::HostId;
 pub use peet_transport::{identity, DeviceKey, Path as ConnectionPath, PublicKey, RelayUrl};
 
 /// How often the client pings the host to measure round-trip time.
@@ -39,6 +41,39 @@ pub enum ConnectError {
     Rejected(RejectReason),
     #[error("handshake failed: {0}")]
     Handshake(String),
+    /// The host does not know this device, and the options gave no way in it offers: no
+    /// password, or `request_access` off. Connect again with one of `methods`.
+    #[error("{host_name} does not know this device yet ({})", describe_methods(.methods))]
+    AuthRequired {
+        host_name: String,
+        methods: Vec<AuthMethod>,
+    },
+    /// The host took the password exchange but did not prove it knows the password: it may
+    /// not be the computer it claims to be.
+    #[error("the host did not prove it knows the password; it may not be the computer you meant")]
+    HostUnproven,
+}
+
+fn describe_methods(methods: &[AuthMethod]) -> String {
+    let password = methods.contains(&AuthMethod::Password);
+    let accept = methods.contains(&AuthMethod::Accept);
+    match (password, accept) {
+        (true, true) => "enter its password, or ask someone there to accept".into(),
+        (true, false) => "enter its password".into(),
+        (false, true) => "ask someone there to accept".into(),
+        (false, false) => "it offers no way in".into(),
+    }
+}
+
+/// Called when the viewer starts waiting for someone at the host to accept, with the host's
+/// name: "Waiting for someone at {name} to accept".
+#[derive(Clone)]
+pub struct OnWaiting(pub Arc<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for OnWaiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnWaiting")
+    }
 }
 
 /// Options for [`connect`].
@@ -56,6 +91,14 @@ pub struct ConnectOptions {
     pub relay: Option<RelayUrl>,
     /// Send everything through the relay, never directly. For testing.
     pub relay_only: bool,
+    /// The host's password, for pairing with a host off the tailnet that does not know this
+    /// device yet. Unused when the host already knows it.
+    pub password: Option<String>,
+    /// When the host does not know this device and offers its accept prompt, ask and wait
+    /// (up to a minute or so) for someone there to answer.
+    pub request_access: bool,
+    /// Told when the wait for someone to accept begins.
+    pub on_waiting: Option<OnWaiting>,
 }
 
 impl Default for ConnectOptions {
@@ -68,6 +111,9 @@ impl Default for ConnectOptions {
             key: None,
             relay: None,
             relay_only: false,
+            password: None,
+            request_access: false,
+            on_waiting: None,
         }
     }
 }
@@ -122,6 +168,8 @@ pub struct SessionInfo {
     pub path: Path,
     /// The host's device key, from its certificate. `None` for a host built before device keys.
     pub host_key: Option<PublicKey>,
+    /// The host's ID at its broker, when it has one.
+    pub broker_id: Option<HostId>,
 }
 
 /// Something the host pushed to us.
@@ -267,35 +315,20 @@ pub async fn connect(target: &Target, opts: ConnectOptions) -> Result<Session, C
     let (mut send, mut recv) = peet_transport::open_bi(&connection, StreamKind::Control).await?;
     send.send(&ClientHello {
         protocol_version: PROTOCOL_VERSION,
-        client_name: opts.client_name,
+        client_name: opts.client_name.clone(),
         capabilities: Capabilities {
-            codecs: opts.codecs,
-            features: opts.features,
+            codecs: opts.codecs.clone(),
+            features: opts.features.clone(),
         },
-        pin: opts.pin,
+        pin: opts.pin.clone(),
     })
     .await?;
-    let hello: ServerHello = recv
-        .recv()
-        .await?
-        .ok_or_else(|| ConnectError::Handshake("host closed the control stream".into()))?;
-    let info = match hello {
-        ServerHello::Accepted {
-            session_id,
-            host_name,
-            codec,
-            capabilities,
-            monitors,
-        } => SessionInfo {
-            session_id,
-            host_name,
-            codec,
-            capabilities,
-            monitors,
-            path: connection.path(),
-            host_key,
-        },
-        ServerHello::Rejected { reason } => return Err(ConnectError::Rejected(reason)),
+    let info = match handshake(&connection, &mut send, &mut recv, &opts, &key, host_key).await {
+        Ok(info) => info,
+        Err(err) => {
+            connection.close(0, b"handshake ended");
+            return Err(err);
+        }
     };
     tracing::info!(
         host = %info.host_name, %target, path = %info.path, ?info.codec, monitors = info.monitors.len(),
@@ -303,6 +336,122 @@ pub async fn connect(target: &Target, opts: ConnectOptions) -> Result<Session, C
         "connected"
     );
     Ok(Session::start(endpoint, connection, send, recv, info))
+}
+
+/// Where the password exchange has got to.
+enum Auth {
+    None,
+    /// Sent our SPAKE2 message.
+    Started(Exchange),
+    /// Sent our confirmation; the host's is due.
+    Confirming(Confirmation),
+    /// The host proved it knows the password.
+    Proven,
+}
+
+/// Reads the host's replies until it accepts or rejects, answering `AuthRequired` along the way.
+async fn handshake(
+    connection: &Connection,
+    send: &mut FramedSend,
+    recv: &mut FramedRecv,
+    opts: &ConnectOptions,
+    key: &DeviceKey,
+    host_key: Option<PublicKey>,
+) -> Result<SessionInfo, ConnectError> {
+    let mut auth = Auth::None;
+    let mut asked = false;
+    loop {
+        let hello: ServerHello = recv
+            .recv()
+            .await?
+            .ok_or_else(|| ConnectError::Handshake("host closed the control stream".into()))?;
+        match hello {
+            ServerHello::Accepted {
+                session_id,
+                host_name,
+                codec,
+                capabilities,
+                monitors,
+                broker_id,
+            } => {
+                if matches!(auth, Auth::Started(_) | Auth::Confirming(_)) {
+                    return Err(ConnectError::HostUnproven);
+                }
+                return Ok(SessionInfo {
+                    session_id,
+                    host_name,
+                    codec,
+                    capabilities,
+                    monitors,
+                    path: connection.path(),
+                    host_key,
+                    broker_id: broker_id.map(HostId),
+                });
+            }
+            ServerHello::Rejected { reason } => return Err(ConnectError::Rejected(reason)),
+            ServerHello::AuthRequired {
+                host_name,
+                methods,
+                password,
+            } => {
+                if asked {
+                    return Err(ConnectError::Handshake("host asked twice".into()));
+                }
+                asked = true;
+                match (&opts.password, password) {
+                    (Some(typed), Some(params)) if methods.contains(&AuthMethod::Password) => {
+                        let host = host_key.ok_or_else(|| {
+                            ConnectError::Handshake("host presents no device key".into())
+                        })?;
+                        let (typed, viewer) = (typed.clone(), key.public());
+                        // Argon2id takes a moment by design; keep it off the async threads.
+                        let (exchange, message) = tokio::task::spawn_blocking(move || {
+                            peet_transport::password::start_viewer(&typed, &params, &viewer, &host)
+                        })
+                        .await
+                        .map_err(|e| ConnectError::Handshake(e.to_string()))?
+                        .map_err(|e| ConnectError::Handshake(e.to_string()))?;
+                        send.send(&ClientAuth::Password { message }).await?;
+                        auth = Auth::Started(exchange);
+                    }
+                    _ if opts.request_access && methods.contains(&AuthMethod::Accept) => {
+                        if let Some(on_waiting) = &opts.on_waiting {
+                            (on_waiting.0)(&host_name);
+                        }
+                        tracing::info!(host = %host_name, "waiting for someone at the host to accept");
+                        send.send(&ClientAuth::RequestAccept).await?;
+                    }
+                    _ => return Err(ConnectError::AuthRequired { host_name, methods }),
+                }
+            }
+            ServerHello::Spake { message } => {
+                let Auth::Started(exchange) = std::mem::replace(&mut auth, Auth::None) else {
+                    return Err(ConnectError::Handshake("unexpected SPAKE2 message".into()));
+                };
+                let binding = connection.channel_binding()?;
+                let confirmation = exchange
+                    .finish(&message, &binding)
+                    .map_err(|_| ConnectError::HostUnproven)?;
+                send.send(&ClientAuth::Confirm {
+                    mac: confirmation.mac(),
+                })
+                .await?;
+                auth = Auth::Confirming(confirmation);
+            }
+            ServerHello::SpakeConfirm { mac } => {
+                let Auth::Confirming(confirmation) = std::mem::replace(&mut auth, Auth::None)
+                else {
+                    return Err(ConnectError::Handshake(
+                        "unexpected key confirmation".into(),
+                    ));
+                };
+                if !confirmation.check(&mac) {
+                    return Err(ConnectError::HostUnproven);
+                }
+                auth = Auth::Proven;
+            }
+        }
+    }
 }
 
 /// An open session. Drop it (or call [`Session::close`]) to disconnect.

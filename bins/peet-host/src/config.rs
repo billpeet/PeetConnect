@@ -20,6 +20,8 @@
 //! token = "pbt_..."  # enrolment token, needed until the broker knows this host
 //! port = 7736
 //! upnp = true        # map the port on the router
+//! accept_prompt = true  # an unpaired device may ask; someone at the tray accepts
+//! password = "argon2id$..."  # written by `peet-host --set-password`, not by hand
 //!
 //! [video]
 //! fps = 60
@@ -105,6 +107,13 @@ pub struct BrokerConfig {
     /// directly. Default true.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upnp: Option<bool>,
+    /// Let an unpaired device ask to connect, and someone at the tray accept. Default true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_prompt: Option<bool>,
+    /// The unattended-access password's verifier (`peet-host --set-password` writes it). An
+    /// unpaired device that knows the password pairs itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -166,6 +175,8 @@ impl FileConfig {
                 token: cli.broker_token.clone(),
                 port: cli.broker_port,
                 upnp: None,
+                accept_prompt: None,
+                password: None,
             }),
             video: VideoConfig {
                 fps: cli.fps,
@@ -205,6 +216,8 @@ const TEMPLATE_HEADER: &str = "\
 # token = \"pbt_...\"       # enrolment token from the broker's operator
 # port = 7736             # UDP
 # upnp = true             # map the port on the router
+# accept_prompt = true    # unpaired devices may ask; someone at the tray accepts
+# password = \"...\"        # set with `peet-host --set-password`, not by hand
 #
 # [video]
 # fps = 60
@@ -286,6 +299,8 @@ pub struct BrokerSettings {
     pub token: Option<String>,
     pub endpoint: peet_transport::BrokerOptions,
     pub upnp: bool,
+    pub accept_prompt: bool,
+    pub password: Option<peet_transport::password::Verifier>,
 }
 
 impl HostConfig {
@@ -332,6 +347,18 @@ impl HostConfig {
                     url,
                     token: b.token.filter(|t| !t.trim().is_empty()),
                     upnp: b.upnp.unwrap_or(true),
+                    accept_prompt: b.accept_prompt.unwrap_or(true),
+                    password: b
+                        .password
+                        .filter(|p| !p.trim().is_empty())
+                        .map(|p| {
+                            p.parse().map_err(|e| {
+                                anyhow::anyhow!(
+                                    "[broker] password: {e}; set it again with peet-host --set-password"
+                                )
+                            })
+                        })
+                        .transpose()?,
                 })
             })
             .transpose()?;
@@ -377,9 +404,106 @@ impl HostConfig {
     }
 }
 
+/// Writes `[broker] password` into the file at `path` (creating the file, or the table, if
+/// needed), or removes it when `verifier` is `None`. Everything else in the file, comments
+/// included, stays as it was. Returns whether the file had a `[broker]` table before.
+pub fn write_password(
+    path: &Path,
+    verifier: Option<&peet_transport::password::Verifier>,
+) -> Result<bool> {
+    let (text, existed) = match std::fs::read_to_string(path) {
+        Ok(text) => (text, true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A new file: the template header, then the table (toml_edit would put a table
+            // added to a comment-only document above the comments).
+            let text = FileConfig {
+                broker: verifier.map(|v| BrokerConfig {
+                    password: Some(v.to_string()),
+                    ..BrokerConfig::default()
+                }),
+                ..FileConfig::default()
+            }
+            .to_file_text()?;
+            (text, false)
+        }
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let had_broker = existed && doc.contains_key("broker");
+    match verifier {
+        Some(verifier) => {
+            let broker = doc
+                .entry("broker")
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()
+                .context("[broker] in the configuration is not a table")?;
+            broker.insert("password", toml_edit::value(verifier.to_string()));
+        }
+        None => {
+            if let Some(broker) = doc.get_mut("broker").and_then(|b| b.as_table_like_mut()) {
+                broker.remove("password");
+            }
+        }
+    }
+    let updated = doc.to_string();
+    // Refuse to write something the host would then fail to read.
+    toml::from_str::<FileConfig>(&updated).context("the updated configuration does not parse")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let temp = path.with_extension("toml.tmp");
+    std::fs::write(&temp, updated).with_context(|| format!("writing {}", temp.display()))?;
+    std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(had_broker)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_edit_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("peet-config-{}", std::process::id()));
+        let path = dir.join("host.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "# my notes\nport = 7745 # keep\n\n[broker]\nurl = \"https://b.example\"\n",
+        )
+        .unwrap();
+        let verifier = peet_transport::password::Verifier::create("correct horse").unwrap();
+        assert!(write_password(&path, Some(&verifier)).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("# my notes\nport = 7745 # keep\n"),
+            "{text}"
+        );
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        let broker = file.broker.unwrap();
+        assert_eq!(broker.url.as_deref(), Some("https://b.example"));
+        assert_eq!(broker.password, Some(verifier.to_string()));
+
+        write_password(&path, None).unwrap();
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.broker.unwrap().password, None);
+
+        // A new file gets the template header and a [broker] table.
+        let fresh = dir.join("fresh.toml");
+        assert!(!write_password(&fresh, Some(&verifier)).unwrap());
+        let text = std::fs::read_to_string(&fresh).unwrap();
+        assert!(
+            text.starts_with("# PeetConnect host configuration"),
+            "{text}"
+        );
+        assert!(toml::from_str::<FileConfig>(&text)
+            .unwrap()
+            .broker
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_example() {
@@ -435,12 +559,16 @@ mod tests {
             token = "pbt_00"
             port = 7800
             upnp = false
+            accept_prompt = false
+            password = "argon2id$m=19456,t=2,p=1$00$00"
         "#,
         )
         .unwrap();
         let b = full.broker.unwrap();
         assert_eq!(b.token.as_deref(), Some("pbt_00"));
         assert_eq!((b.port, b.upnp), (Some(7800), Some(false)));
+        assert_eq!(b.accept_prompt, Some(false));
+        assert!(b.password.is_some());
         let no_broker: FileConfig = toml::from_str("port = 1").unwrap();
         assert_eq!(no_broker.broker, None);
     }

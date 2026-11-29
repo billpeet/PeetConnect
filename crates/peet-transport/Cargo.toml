@@ -11,6 +11,8 @@ rust-version.workspace = true
 peet-broker-api.workspace = true
 peet-proto.workspace = true
 
+# The host password: Argon2id to derive the secret, SPAKE2 to prove it.
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 bytes.workspace = true
 dirs.workspace = true
 # UPnP for the iroh endpoint's port; hyper is already in the tree.
@@ -27,6 +29,7 @@ ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+spake2 = "0.4"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -34,6 +34,20 @@ struct Cli {
     #[arg(long, global = true, requires = "relay")]
     relay_only: bool,
 
+    /// The host's password, to pair this device with a host off the tailnet that does not
+    /// know it yet.
+    #[arg(long, global = true, env = "PEET_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+
+    /// If the host does not know this device, ask someone there to accept, and wait.
+    #[arg(long, global = true)]
+    request_access: bool,
+
+    /// Present the device key in this file (created if missing) instead of this user's
+    /// client key. Testing aid.
+    #[arg(long, global = true)]
+    key: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -233,7 +247,21 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let _ = RELAY.set((cli.relay.clone(), cli.relay_only));
+    let key = match &cli.key {
+        Some(path) => Some(std::sync::Arc::new(
+            peet_core::DeviceKey::load_or_create(path)
+                .with_context(|| format!("loading the key in {}", path.display()))?
+                .0,
+        )),
+        None => None,
+    };
+    let _ = CONNECT.set(ConnectFlags {
+        relay: cli.relay.clone(),
+        relay_only: cli.relay_only,
+        password: cli.password.clone(),
+        request_access: cli.request_access,
+        key,
+    });
     let result = run(cli).await;
     // Let sessions dropped on the way out close their endpoints cleanly.
     peet_core::finish_closing().await;
@@ -633,6 +661,7 @@ async fn run(cli: Cli) -> Result<()> {
                     "host": info.host_name,
                     "key": key.map(|k| k.to_string()),
                     "fingerprint": key.map(|k| k.fingerprint()),
+                    "broker_id": info.broker_id.map(|id| id.to_string()),
                     "path": info.path.to_string(),
                 }))?;
             } else {
@@ -647,6 +676,9 @@ async fn run(cli: Cli) -> Result<()> {
                         "{} presents no device key (built before 0.5)",
                         info.host_name
                     ),
+                }
+                if let Some(id) = info.broker_id {
+                    println!("broker ID {id}");
                 }
             }
         }
@@ -747,14 +779,32 @@ pub(crate) fn virtual_point(
     Ok((target.bounds.x + x, target.bounds.y + y))
 }
 
-/// `--relay` and `--relay-only`, for every connection this process makes.
-static RELAY: OnceLock<(Option<peet_core::RelayUrl>, bool)> = OnceLock::new();
+/// Global flags that shape every connection this process makes.
+#[derive(Debug)]
+struct ConnectFlags {
+    relay: Option<peet_core::RelayUrl>,
+    relay_only: bool,
+    password: Option<String>,
+    request_access: bool,
+    key: Option<std::sync::Arc<peet_core::DeviceKey>>,
+}
 
-/// Applies `--relay` and `--relay-only` to connection options.
+static CONNECT: OnceLock<ConnectFlags> = OnceLock::new();
+
+/// Applies `--relay`, `--relay-only`, `--password`, `--request-access` and `--key` to
+/// connection options.
 pub(crate) fn with_relay(mut opts: ConnectOptions) -> ConnectOptions {
-    if let Some((relay, relay_only)) = RELAY.get() {
-        opts.relay.clone_from(relay);
-        opts.relay_only = *relay_only;
+    if let Some(flags) = CONNECT.get() {
+        opts.relay.clone_from(&flags.relay);
+        opts.relay_only = flags.relay_only;
+        opts.password.clone_from(&flags.password);
+        opts.request_access = flags.request_access;
+        if flags.key.is_some() {
+            opts.key.clone_from(&flags.key);
+        }
+        opts.on_waiting = Some(peet_core::OnWaiting(std::sync::Arc::new(|host: &str| {
+            eprintln!("Waiting for someone at {host} to accept...");
+        })));
     }
     opts
 }
@@ -769,9 +819,14 @@ async fn open_session(host: &str, pin: Option<String>) -> Result<Session> {
         pin,
         ..ConnectOptions::default()
     });
-    peet_core::connect(&target, opts)
-        .await
-        .with_context(|| format!("connecting to {host} ({target})"))
+    match peet_core::connect(&target, opts).await {
+        Ok(session) => Ok(session),
+        Err(err @ peet_core::ConnectError::AuthRequired { .. }) => Err(anyhow::anyhow!(
+            "{err}: pass --password (or set PEET_PASSWORD), or --request-access"
+        ))
+        .with_context(|| format!("connecting to {host} ({target})")),
+        Err(err) => Err(err).with_context(|| format!("connecting to {host} ({target})")),
+    }
 }
 
 pub(crate) async fn fetch_status(api: &LocalApi) -> Result<Status> {

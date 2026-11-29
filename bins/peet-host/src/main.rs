@@ -8,11 +8,13 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use clap::Parser;
 
 mod config;
+mod paired;
 
 #[derive(Debug, Parser)]
 #[command(name = "peet-host", version, about = "PeetConnect host")]
@@ -87,6 +89,18 @@ pub struct Cli {
     /// Internal: the per-session worker the service launches into the interactive desktop.
     #[arg(long, hide = true)]
     session_worker: bool,
+    /// Set the password that lets a device pair off the tailnet, and exit. It is asked for
+    /// (twice) at the console, or read from one line of standard input. Restart the host
+    /// afterwards.
+    #[arg(long, conflicts_with = "clear_password")]
+    set_password: bool,
+    /// Remove the password, and exit. Devices already paired stay paired.
+    #[arg(long)]
+    clear_password: bool,
+    /// With --set-password or --clear-password: change the service's configuration in
+    /// %ProgramData% (needs an elevated prompt) instead of this user's.
+    #[arg(long)]
+    for_service: bool,
 }
 
 impl Cli {
@@ -98,6 +112,15 @@ impl Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.set_password || cli.clear_password {
+        // Before the configuration is read: a broken password line is one reason to be here.
+        let path = cli
+            .config
+            .clone()
+            .or_else(|| config::default_path(cli.for_service))
+            .context("no folder for the configuration file")?;
+        return password_command(cli.set_password, &path, cli.for_service);
+    }
     // The service and its worker have no console: they log to %ProgramData%\PeetConnect\logs.
     let machine = cli.service || cli.session_worker || cli.install;
     init_logging(&cli);
@@ -124,6 +147,106 @@ fn main() -> anyhow::Result<()> {
     {
         let _ = (config, config_path);
         anyhow::bail!("peet-host currently supports Windows only")
+    }
+}
+
+/// `--set-password` and `--clear-password`.
+fn password_command(set: bool, path: &Path, machine: bool) -> anyhow::Result<()> {
+    let verifier = if set {
+        let password = read_new_password()?;
+        Some(peet_transport::password::Verifier::create(&password)?)
+    } else {
+        None
+    };
+    let had_broker = config::write_password(path, verifier.as_ref())?;
+    #[cfg(windows)]
+    if machine {
+        machine::secure_config(path)?;
+    }
+    #[cfg(not(windows))]
+    let _ = machine;
+    if set {
+        println!("Password set in {}.", path.display());
+        if !had_broker {
+            println!(
+                "The file had no [broker] table, so one was added: the host now takes direct \
+                 connections off the tailnet. Add a broker url to be reachable by ID."
+            );
+        }
+    } else {
+        println!("Password removed from {}.", path.display());
+    }
+    println!("Restart the host (or the PeetConnect service) for it to take effect.");
+    Ok(())
+}
+
+/// The new password: typed twice without echo at a console, or one line of piped input.
+fn read_new_password() -> anyhow::Result<String> {
+    use std::io::BufRead as _;
+    let read_line = || -> anyhow::Result<String> {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .context("reading the password")?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    };
+    let Some(_echo_off) = console::EchoOff::new() else {
+        return read_line();
+    };
+    eprint!("New password: ");
+    let first = read_line()?;
+    eprint!("\nAgain: ");
+    let second = read_line()?;
+    eprintln!();
+    anyhow::ensure!(first == second, "the two passwords differ");
+    Ok(first)
+}
+
+#[cfg(windows)]
+mod console {
+    use windows::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_ECHO_INPUT,
+        STD_INPUT_HANDLE,
+    };
+
+    /// Turns off console echo until dropped. `None` when standard input is not a console.
+    pub struct EchoOff(CONSOLE_MODE);
+
+    impl EchoOff {
+        pub fn new() -> Option<Self> {
+            // SAFETY: querying and setting the mode of our own standard input handle.
+            unsafe {
+                let input = GetStdHandle(STD_INPUT_HANDLE).ok()?;
+                let mut mode = CONSOLE_MODE::default();
+                GetConsoleMode(input, &raw mut mode).ok()?;
+                SetConsoleMode(input, mode & !ENABLE_ECHO_INPUT).ok()?;
+                Some(Self(mode))
+            }
+        }
+    }
+
+    impl Drop for EchoOff {
+        fn drop(&mut self) {
+            // SAFETY: restoring the mode saved in `new`.
+            unsafe {
+                if let Ok(input) = GetStdHandle(STD_INPUT_HANDLE) {
+                    let _ = SetConsoleMode(input, self.0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod console {
+    /// No echo control off Windows: input is read as a line.
+    pub struct EchoOff;
+
+    impl EchoOff {
+        pub fn new() -> Option<Self> {
+            None
+        }
     }
 }
 
@@ -215,6 +338,7 @@ mod host {
     use crate::broker;
     use crate::config::{BrokerSettings, HostConfig};
     use crate::control::ControlHub;
+    use crate::paired::PairedStore;
     use crate::session::{self, HostState};
 
     pub fn run(config: HostConfig, config_path: Option<PathBuf>, machine: bool) -> Result<()> {
@@ -226,7 +350,7 @@ mod host {
             .enable_all()
             .build()?;
         let key = load_host_key(machine);
-        runtime.block_on(serve(config, config_path, key))
+        runtime.block_on(serve(config, config_path, key, machine))
     }
 
     /// Loads the host's device key, creating it on first start. The service's key is locked
@@ -262,7 +386,12 @@ mod host {
         }
     }
 
-    async fn serve(config: HostConfig, config_path: Option<PathBuf>, key: DeviceKey) -> Result<()> {
+    async fn serve(
+        config: HostConfig,
+        config_path: Option<PathBuf>,
+        key: DeviceKey,
+        machine: bool,
+    ) -> Result<()> {
         if !config.admits_anyone() {
             tracing::warn!(
                 "no allow rules configured: every connection will be rejected. \
@@ -301,9 +430,17 @@ mod host {
         let broker = off_tailnet.as_ref().and_then(|o| o.endpoint.clone());
 
         let listen = endpoint.local_addr()?.to_string();
+        let paired_path = if machine {
+            Some(crate::machine::paired_path())
+        } else {
+            config_path
+                .as_ref()
+                .map(|p| p.with_file_name("paired.toml"))
+        };
+        let paired = PairedStore::load(paired_path, machine);
         let state = Arc::new(HostState {
             host_key: key.public(),
-            auth: Authoriser::new(config.allow.clone(), config.allow_devices.clone()),
+            auth: Authoriser::new(config.allow.clone(), config.allow_devices.clone(), paired),
             hub: ControlHub::new(config_path, off_tailnet.as_ref().map(|o| o.status.clone())),
             config,
             next_session: AtomicU64::new(0),

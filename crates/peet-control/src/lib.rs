@@ -9,6 +9,10 @@
 //! person about (someone connected, left, or was turned away). The client sends [`Request`]s
 //! at any time; the host answers with the updated status, not with a reply per request.
 //!
+//! A client that can put a question to the person at the screen (the tray) sends
+//! [`Request::AnswerAccessRequests`]. Only such clients get [`Notice::AccessRequest`]: an
+//! unpaired device asking to connect. They answer with [`Request::AnswerAccess`].
+//!
 //! The pipe accepts no remote clients, and its security descriptor admits SYSTEM,
 //! administrators, the host process's owner and interactive users. The last one matters when
 //! the host runs as the service worker under SYSTEM and the tray runs as the signed-in user.
@@ -42,6 +46,24 @@ pub enum Request {
     SetPaused { paused: bool },
     /// Stop the host. Honoured in console mode only: the service would restart its worker.
     Shutdown,
+    /// This client can ask the person at the screen whether to let a device in: send it
+    /// [`Notice::AccessRequest`]s. Without one such client the host does not offer the prompt.
+    AnswerAccessRequests,
+    /// The answer to [`Notice::AccessRequest`] `id`.
+    AnswerAccess { id: u64, answer: AccessAnswer },
+    /// Forget a paired device (64 hex digits). Its sessions end.
+    Unpair { key: String },
+}
+
+/// What the person at the host decided about a device asking to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessAnswer {
+    /// Admit this session only.
+    Accept,
+    /// Admit it and pair the device, so it gets in without asking next time.
+    AlwaysAllow,
+    Deny,
 }
 
 /// Host to client.
@@ -55,6 +77,7 @@ pub enum HostMessage {
 
 /// Everything a status display needs, sent whole on every change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // independent facts about the host
 pub struct HostStatus {
     /// Name shown to viewers.
     pub name: String,
@@ -80,7 +103,64 @@ pub struct HostStatus {
     /// Connections off the tailnet, when host.toml has a `[broker]` table.
     #[serde(default)]
     pub broker: Option<BrokerStatus>,
+    /// Devices that get in off the tailnet without asking (`paired.toml`).
+    #[serde(default)]
+    pub paired: Vec<PairedDevice>,
+    /// An unpaired device can pair with the host's password.
+    #[serde(default)]
+    pub password_set: bool,
+    /// An unpaired device can ask, and someone at the host can accept.
+    #[serde(default)]
+    pub accept_prompt: bool,
     pub sessions: Vec<SessionInfo>,
+}
+
+/// A device the host lets in without asking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDevice {
+    /// The device key, 64 hex digits.
+    pub key: String,
+    /// Who it is, as well as the host could tell when it paired.
+    pub label: String,
+    pub paired_by: PairedBy,
+    /// When it paired, seconds since the Unix epoch.
+    pub paired_unix: u64,
+}
+
+impl PairedDevice {
+    /// `alice@example.com on laptop (b448 66f9 e59f)`.
+    pub fn describe(&self) -> String {
+        let fingerprint: String = self.key.chars().take(12).collect();
+        let grouped = fingerprint
+            .as_bytes()
+            .chunks(4)
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("{} ({grouped})", self.label)
+    }
+}
+
+/// How a device came to be paired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairedBy {
+    /// It connected over Tailscale and passed the allow-list.
+    Tailscale,
+    /// It knew the host's password.
+    Password,
+    /// Someone at the host chose Always allow.
+    Accept,
+}
+
+impl std::fmt::Display for PairedBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tailscale => "over Tailscale",
+            Self::Password => "with the password",
+            Self::Accept => "accepted at this computer",
+        })
+    }
 }
 
 /// The host's iroh endpoint and its standing with the broker.
@@ -221,6 +301,25 @@ pub enum Notice {
         /// Who tried, as well as the host could tell.
         who: String,
         reason: String,
+    },
+    /// An unpaired device asks to connect. Sent only to clients that sent
+    /// [`Request::AnswerAccessRequests`]; answer with [`Request::AnswerAccess`] within
+    /// `timeout_secs`, after which the host turns the device away.
+    AccessRequest {
+        id: u64,
+        /// The name the viewer gave (its computer name).
+        name: String,
+        /// The device key, 64 hex digits.
+        key: String,
+        /// The key's short fingerprint, `b448 66f9 e59f`.
+        fingerprint: String,
+        /// How it is connected: `direct 203.0.113.5:51000` or `relayed`.
+        path: String,
+        timeout_secs: u32,
+    },
+    /// Access request `id` is over (answered elsewhere, timed out, or the viewer gave up).
+    AccessRequestEnded {
+        id: u64,
     },
 }
 
@@ -386,6 +485,14 @@ mod tests {
             config_path: None,
             log_path: None,
             host_key: Some("ab".repeat(32)),
+            paired: vec![PairedDevice {
+                key: "cd".repeat(32),
+                label: "a@b.c on laptop".into(),
+                paired_by: PairedBy::Tailscale,
+                paired_unix: 1_764_300_000,
+            }],
+            password_set: true,
+            accept_prompt: true,
             broker: Some(BrokerStatus {
                 url: Some("https://broker.example.net".into()),
                 listen: Some("192.168.1.2:7736".into()),
@@ -435,6 +542,28 @@ mod tests {
             panic!("not a status");
         };
         assert_eq!(status.broker, None);
+        assert!(status.paired.is_empty() && !status.password_set && !status.accept_prompt);
+    }
+
+    #[test]
+    fn access_messages() {
+        let answer = Request::AnswerAccess {
+            id: 3,
+            answer: AccessAnswer::AlwaysAllow,
+        };
+        let text = serde_json::to_string(&answer).unwrap();
+        assert_eq!(
+            text,
+            r#"{"type":"answer_access","id":3,"answer":"always_allow"}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), answer);
+        let device = PairedDevice {
+            key: "b44866f9e59ff21c6544ec10499325e6a368f2e87bb74d4ae3d273ce12197875".into(),
+            label: "office-pc".into(),
+            paired_by: PairedBy::Password,
+            paired_unix: 0,
+        };
+        assert_eq!(device.describe(), "office-pc (b448 66f9 e59f)");
     }
 
     #[test]

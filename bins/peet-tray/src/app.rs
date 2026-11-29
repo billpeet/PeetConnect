@@ -31,11 +31,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetMessageW, GetSystemMetrics, KillTimer, LoadImageW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     TrackPopupMenu, TranslateMessage, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_TIMER, WNDCLASSW,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, TPM_BOTTOMALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_TIMER, WNDCLASSW,
 };
 
+use crate::access::{self, Prompts};
 use crate::host;
 use crate::link::{self, Shared};
 use crate::update;
@@ -67,6 +68,8 @@ const CMD_UPDATE_CHECK: usize = 10;
 const CMD_UPDATE_AUTO: usize = 11;
 const CMD_COPY_ID: usize = 12;
 const SESSION_BASE: usize = 100;
+/// Paired devices use PAIRED_BASE + index.
+const PAIRED_BASE: usize = 200;
 
 /// Icon resources embedded by build.rs.
 struct Icons {
@@ -119,6 +122,10 @@ struct App {
     child: Option<Child>,
     /// Session IDs behind the session menu items of the menu currently shown.
     menu_sessions: Vec<u64>,
+    /// Paired devices behind the menu currently shown: key and description.
+    menu_paired: Vec<(String, String)>,
+    /// Open accept prompts.
+    prompts: Prompts,
     /// The updater, for an installed copy: its install scope and command channel.
     updater: Option<(Scope, std::sync::mpsc::Sender<update::Command>)>,
 }
@@ -141,6 +148,8 @@ enum Deferred {
     Open(PathBuf),
     EditElevated(PathBuf),
     RestartService,
+    /// Ask before forgetting a paired device: key, description, owner window, request queue.
+    Unpair(String, String, HWND, UnboundedSender<Request>),
 }
 
 impl Deferred {
@@ -149,8 +158,44 @@ impl Deferred {
             Deferred::Open(path) => host::open(&path),
             Deferred::EditElevated(path) => host::edit_elevated(&path),
             Deferred::RestartService => host::restart_service(),
+            Deferred::Unpair(key, describe, hwnd, requests) => {
+                if confirm_unpair(hwnd, &describe) {
+                    let _ = requests.send(Request::Unpair { key });
+                }
+            }
         }
     }
+}
+
+/// Asks whether to forget a paired device.
+fn confirm_unpair(hwnd: HWND, describe: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
+    };
+    let text = wide(&format!(
+        "Remove {describe}?\n\nIt will have to pair again (password, accept prompt or a \
+         Tailscale connection) to connect off the tailnet. Its open sessions end now."
+    ));
+    // SAFETY: plain modal message box owned by our window; the strings outlive the call.
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            w!("PeetConnect"),
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND,
+        ) == IDYES
+    }
+}
+
+/// The single-instance mutex: one tray per sign-in session, or per control pipe when
+/// `PEETCONNECT_CONTROL_PIPE` points a development tray at its own host.
+fn instance_mutex_name() -> Vec<u16> {
+    let suffix = std::env::var(peet_control::PIPE_NAME_ENV)
+        .ok()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .map_or_else(String::new, |n| format!("-{n}"));
+    wide(&format!(r"Local\PeetConnectTray{suffix}"))
 }
 
 /// The host's log: the one it reports (the service worker writes its own), else the file the
@@ -187,7 +232,8 @@ pub fn run(start_host: bool) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // One tray per sign-in session. The handle is deliberately kept for the process lifetime.
-        let _mutex = CreateMutexW(None, true, w!(r"Local\PeetConnectTray"))?;
+        let name = instance_mutex_name();
+        let _mutex = CreateMutexW(None, true, PCWSTR(name.as_ptr()))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
@@ -260,6 +306,8 @@ pub fn run(start_host: bool) -> Result<()> {
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         child: None,
         menu_sessions: Vec::new(),
+        menu_paired: Vec::new(),
+        prompts: Prompts::default(),
         updater,
     };
     app.add_icon();
@@ -310,6 +358,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESU
         WM_APP_UPDATE => {
             let handled = with_app(|app| {
                 app.refresh();
+                app.handle_access();
                 app.show_notices();
                 if app.shared.lock().expect("shared poisoned").quit {
                     // SAFETY: ends the message loop; cleanup happens after it returns.
@@ -473,6 +522,35 @@ impl App {
         }
     }
 
+    /// Opens a prompt for each new access request, and closes those the host withdrew.
+    fn handle_access(&self) {
+        let access = std::mem::take(&mut self.shared.lock().expect("shared poisoned").access);
+        for notice in access {
+            match notice {
+                Notice::AccessRequest {
+                    id,
+                    name,
+                    fingerprint,
+                    path,
+                    timeout_secs,
+                    ..
+                } => access::ask(
+                    access::Question {
+                        id,
+                        name,
+                        fingerprint,
+                        path,
+                        timeout_secs,
+                    },
+                    &self.prompts,
+                    self.requests.clone(),
+                ),
+                Notice::AccessRequestEnded { id } => self.prompts.end(id),
+                _ => {}
+            }
+        }
+    }
+
     fn update_command(&self, command: update::Command) {
         if let Some((_, tx)) = &self.updater {
             let _ = tx.send(command);
@@ -515,6 +593,7 @@ impl App {
         };
 
         self.menu_sessions.clear();
+        self.menu_paired.clear();
         match &status {
             None => {
                 item(
@@ -545,6 +624,12 @@ impl App {
                     item(MF_STRING | MF_GRAYED, 0, &shorten(&broker.summary()))?;
                     if let Some(id) = broker.host_id {
                         item(MF_STRING, CMD_COPY_ID, &format!("Copy host ID {id}"))?;
+                    }
+                    let paired = self.paired_menu(s)?;
+                    let label = wide(&format!("Paired devices ({})", s.paired.len()));
+                    // SAFETY: `paired` becomes owned by `menu`, which `show_menu` destroys.
+                    unsafe {
+                        AppendMenuW(menu, MF_POPUP, paired.0 as usize, PCWSTR(label.as_ptr()))?;
                     }
                 }
                 separator()?;
@@ -646,6 +731,40 @@ impl App {
         Ok((menu, self.hwnd))
     }
 
+    /// The Paired devices submenu: how new devices get in, then one item per paired device,
+    /// which removes it.
+    fn paired_menu(&mut self, s: &HostStatus) -> Result<HMENU> {
+        // SAFETY: a fresh popup menu, attached to the main menu by the caller.
+        let menu = unsafe { CreatePopupMenu() }?;
+        let item = |flags, id: usize, text: &str| {
+            let wide = wide(text);
+            // SAFETY: `wide` outlives the call; the menu copies the text.
+            unsafe { AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr())) }
+        };
+        let ways = match (s.password_set, s.accept_prompt) {
+            (true, true) => "New devices pair with the password or at the accept prompt",
+            (true, false) => "New devices pair with the password",
+            (false, true) => "New devices pair at the accept prompt",
+            (false, false) => "New devices pair only over Tailscale",
+        };
+        item(MF_STRING | MF_GRAYED, 0, ways)?;
+        // SAFETY: as above.
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }?;
+        if s.paired.is_empty() {
+            item(MF_STRING | MF_GRAYED, 0, "No paired devices")?;
+        }
+        for (i, device) in s.paired.iter().enumerate() {
+            let describe = device.describe();
+            item(
+                MF_STRING,
+                PAIRED_BASE + i,
+                &shorten(&format!("Remove {describe}\t{}", device.paired_by)),
+            )?;
+            self.menu_paired.push((device.key.clone(), describe));
+        }
+        Ok(menu)
+    }
+
     /// Acts on a menu choice. Anything that may pump messages (opening files through the
     /// shell) is returned for the caller to run once the app borrow is released.
     fn command(&mut self, id: usize) -> Option<Deferred> {
@@ -714,6 +833,16 @@ impl App {
                 }
                 // Let the updater act on the new setting now rather than at its next poll.
                 self.update_command(update::Command::Recheck);
+            }
+            id if id >= PAIRED_BASE => {
+                if let Some((key, describe)) = self.menu_paired.get(id - PAIRED_BASE) {
+                    return Some(Deferred::Unpair(
+                        key.clone(),
+                        describe.clone(),
+                        self.hwnd,
+                        self.requests.clone(),
+                    ));
+                }
             }
             id if id >= SESSION_BASE => {
                 if let Some(&session) = self.menu_sessions.get(id - SESSION_BASE) {
@@ -839,6 +968,11 @@ fn notice_text(notices: &[Notice]) -> Option<(String, String)> {
             format!("{} left ({reason})", session.describe()),
         ),
         Notice::Rejected { who, reason } => ("Connection refused", format!("{who}: {reason}")),
+        // Shown as dialogs, never queued here.
+        Notice::AccessRequest { name, .. } => {
+            ("Connection request", format!("{name} asks to connect"))
+        }
+        Notice::AccessRequestEnded { .. } => ("Connection request", String::new()),
     };
     match notices {
         [] => None,

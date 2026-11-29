@@ -50,6 +50,10 @@ pub fn key_path() -> PathBuf {
     dir().join("host.key")
 }
 
+pub fn paired_path() -> PathBuf {
+    dir().join("paired.toml")
+}
+
 pub fn log_dir() -> PathBuf {
     dir().join("logs")
 }
@@ -85,7 +89,7 @@ pub fn secure() -> Result<()> {
         return Err(windows::core::Error::from(result.to_hresult()))
             .with_context(|| format!("securing {} (needs an elevated prompt)", dir.display()));
     }
-    for secret in [config_path(), key_path()] {
+    for secret in [config_path(), key_path(), paired_path()] {
         if secret.exists() {
             secure_config(&secret)?;
         }

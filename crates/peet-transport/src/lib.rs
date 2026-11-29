@@ -23,6 +23,7 @@ pub mod broker;
 mod conn;
 pub mod directory;
 pub mod identity;
+pub mod password;
 mod stream;
 mod tls;
 mod upnp;
@@ -215,6 +216,7 @@ mod tests {
             let incoming = server.accept().await.unwrap();
             let connection = Connection::Quinn(incoming.await.unwrap());
             assert_eq!(connection.peer_key(), Some(client_public));
+            let binding = connection.channel_binding().unwrap();
             let (kind, mut send, mut recv) = accept_bi(&connection).await.unwrap();
             assert_eq!(kind, StreamKind::Control);
             let msg: peet_proto::ControlMessage = recv.recv().await.unwrap().unwrap();
@@ -227,9 +229,11 @@ mod tests {
             // is delivered rather than overtaken by a connection close.
             let _ = recv.recv::<peet_proto::ControlMessage>().await;
             connection.closed().await;
+            binding
         });
         let (_endpoint, connection) = connect(addr, &client_key).await.unwrap();
         assert_eq!(connection.peer_key(), Some(host_public));
+        let binding = connection.channel_binding().unwrap();
         let (mut send, mut recv) = open_bi(&connection, StreamKind::Control).await.unwrap();
         send.send(&peet_proto::ControlMessage::Ping { nonce: 7 })
             .await
@@ -242,6 +246,10 @@ mod tests {
             .unwrap()
             .is_none());
         connection.close(0, b"done");
-        server_task.await.unwrap();
+        assert_eq!(
+            server_task.await.unwrap(),
+            binding,
+            "both ends export the same binding"
+        );
     }
 }
