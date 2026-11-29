@@ -114,11 +114,11 @@ pub async fn connect(addr: SocketAddr, key: &DeviceKey) -> Result<(EndpointGuard
 }
 
 /// Keeps a client endpoint's socket open for as long as its connection is in use. Dropping it
-/// shuts the endpoint down.
+/// shuts the endpoint down (an iroh endpoint, once every session sharing it has dropped it).
 #[derive(Debug)]
 pub enum EndpointGuard {
     Quinn(quinn::Endpoint),
-    Iroh(BrokerEndpoint),
+    Iroh(std::sync::Arc<BrokerEndpoint>),
 }
 
 fn transport_config() -> Arc<quinn::TransportConfig> {

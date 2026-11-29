@@ -16,10 +16,10 @@ use gpui::RenderImage;
 use image::{Frame, ImageBuffer};
 use peet_capture::windows::D3dDevice;
 use peet_codec::windows::MfH264Decoder;
-use peet_core::{ConnectOptions, Control, Event};
+use peet_core::{ConnectOptions, ConnectionPath, Control, Event};
 use peet_proto::{
-    Codec, ControlMessage, CursorShape, Feature, InputEvent, MonitorId, MonitorInfo, RejectReason,
-    SourceId, VideoFrame, WindowChange, WindowId, WindowInfo,
+    AuthMethod, Codec, ControlMessage, CursorShape, Feature, InputEvent, MonitorId, MonitorInfo,
+    RejectReason, SourceId, VideoFrame, WindowChange, WindowId, WindowInfo,
 };
 use smallvec::SmallVec;
 use tokio::sync::mpsc;
@@ -60,6 +60,26 @@ pub struct RemoteStatus {
     pub rejected: Option<RejectReason>,
     /// A session that once worked was lost and is being re-established.
     pub reconnecting: bool,
+    /// How packets reach the host: "Tailscale", "Broker · direct", "Broker · relayed".
+    pub path: String,
+    /// The host key's fingerprint, when this is the first connection to the host through the
+    /// broker (the user should check it against the host's tray).
+    pub first_contact: Option<String>,
+    /// Waiting for someone at this host (its name) to accept.
+    pub waiting: Option<String>,
+    /// The host does not know this device; these are the ways in it offers.
+    pub auth_methods: Option<Vec<AuthMethod>>,
+}
+
+/// The session bar's name for a path.
+pub fn path_label(path: &ConnectionPath) -> String {
+    match path {
+        ConnectionPath::Quic(addr) if peet_core::is_tailscale_ip(addr.ip()) => "Tailscale".into(),
+        ConnectionPath::Quic(_) => "Direct".into(),
+        ConnectionPath::Direct(_) => "Broker · direct".into(),
+        ConnectionPath::Relay => "Broker · relayed".into(),
+        ConnectionPath::Unknown => "Broker".into(),
+    }
 }
 
 impl RemoteStatus {
@@ -350,6 +370,10 @@ pub struct Config {
 pub struct SessionConfig {
     pub target: String,
     pub pin: Option<String>,
+    /// The host's password, for pairing with a host that does not know this device.
+    pub password: Option<String>,
+    /// If the host does not know this device, ask someone there to accept.
+    pub request_access: bool,
     pub monitor: Option<u32>,
     /// Window to show on the first connection: id or title substring.
     pub window: Option<String>,
@@ -383,7 +407,12 @@ pub fn run(config: Config) -> Result<()> {
                 shared.status.lock().expect("status poisoned").message = err.to_string();
             }
         })?;
-    let result = runtime.block_on(session_loop(session_config, &shared, frame_tx));
+    let result = runtime.block_on(async {
+        let result = session_loop(session_config, &shared, frame_tx).await;
+        // Let a dropped broker endpoint close cleanly before the runtime goes.
+        peet_core::finish_closing().await;
+        result
+    });
     drop(runtime);
     let _ = decode_thread.join();
     result
@@ -425,14 +454,9 @@ async fn session_loop(
                 // Only a session that once worked is worth retrying: a host that never
                 // answered, or one that rejected us, is reported straight back to the user.
                 if !ever_connected
-                    || matches!(
-                        err.downcast_ref::<peet_core::ConnectError>(),
-                        Some(
-                            peet_core::ConnectError::Rejected(_)
-                                | peet_core::ConnectError::AuthRequired { .. }
-                                | peet_core::ConnectError::HostUnproven
-                        )
-                    )
+                    || err
+                        .downcast_ref::<peet_core::ConnectError>()
+                        .is_some_and(peet_core::ConnectError::is_final)
                 {
                     return Err(err);
                 }
@@ -465,13 +489,19 @@ async fn session(
     set_message(shared, format!("resolving {}", config.target));
     let target = peet_core::resolve(&config.target).await?;
     set_message(shared, format!("connecting to {target}"));
+    let waiting = shared.clone();
     let opts = ConnectOptions {
         pin: config.pin.clone(),
+        password: config.password.clone(),
+        request_access: config.request_access,
+        on_waiting: Some(peet_core::OnWaiting(Arc::new(move |host: &str| {
+            waiting.status.lock().expect("status poisoned").waiting = Some(host.to_string());
+        }))),
         ..ConnectOptions::default()
     };
-    let session = peet_core::connect(&target, opts)
-        .await
-        .with_context(|| format!("connecting to {target}"))?;
+    let result = peet_core::connect(&target, opts).await;
+    shared.status.lock().expect("status poisoned").waiting = None;
+    let session = result.with_context(|| format!("connecting to {target}"))?;
     let (info, control, mut events, guard) = session.split();
 
     // After a reconnect, go back to what the user was watching.
@@ -515,6 +545,11 @@ async fn session(
         status.connected = true;
         status.reconnecting = false;
         status.message = String::new();
+        status.path = path_label(&info.path);
+        status.first_contact = info
+            .first_contact
+            .then(|| info.host_key.map(|k| k.fingerprint()))
+            .flatten();
     }
     *shared.control.lock().expect("control poisoned") = Some(control.clone());
     let wanted_streams: Vec<SourceId> = if let Some(window) = &window {
@@ -639,7 +674,10 @@ async fn session(
             }
             _ = rtt_tick.tick() => {
                 let rtt = control.rtt().map(|d| d.as_secs_f64() * 1e3);
-                shared.status.lock().expect("status poisoned").rtt_ms = rtt;
+                let path = path_label(&guard.path());
+                let mut status = shared.status.lock().expect("status poisoned");
+                status.rtt_ms = rtt;
+                status.path = path;
             }
             _ = quit_tick.tick() => {
                 if shared.quit.load(Ordering::Relaxed) {
@@ -679,6 +717,21 @@ async fn session(
 /// Turns a session error into a sentence for the user, plus the reject reason when the host
 /// turned us away.
 pub fn describe_error(err: &anyhow::Error) -> (String, Option<RejectReason>) {
+    use peet_core::ConnectError as E;
+    // These say everything themselves; the "connecting to ..." context only repeats the host.
+    if let Some(
+        e @ (E::AuthRequired { .. }
+        | E::HostUnproven
+        | E::WrongHost { .. }
+        | E::NoBroker
+        | E::NotRegistered { .. }
+        | E::UnknownHost(_)
+        | E::Offline { .. }
+        | E::NoRoute(_)),
+    ) = err.downcast_ref::<E>()
+    {
+        return (e.to_string(), None);
+    }
     if let Some(peet_core::ConnectError::Rejected(reason)) =
         err.downcast_ref::<peet_core::ConnectError>()
     {

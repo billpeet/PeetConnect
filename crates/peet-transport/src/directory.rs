@@ -130,6 +130,16 @@ impl Directory {
             .await
     }
 
+    /// Looks a host up by its device key. Only registered devices may.
+    pub async fn host_by_key(&self, key: crate::PublicKey) -> Result<HostInfo> {
+        self.call::<(), _>(
+            "GET",
+            &peet_broker_api::host_by_key_path(&key.to_string()),
+            None,
+        )
+        .await
+    }
+
     async fn call<B: serde::Serialize, T: DeserializeOwned>(
         &self,
         method: &str,

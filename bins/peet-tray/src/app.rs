@@ -625,6 +625,12 @@ impl App {
                     if let Some(id) = broker.host_id {
                         item(MF_STRING, CMD_COPY_ID, &format!("Copy host ID {id}"))?;
                     }
+                    // A viewer reaching this host by ID for the first time shows this, so the
+                    // person there can check they reached the right computer.
+                    if let Some(key) = s.host_key.as_deref().filter(|k| k.len() >= 12) {
+                        let fingerprint = format!("{} {} {}", &key[..4], &key[4..8], &key[8..12]);
+                        item(MF_STRING | MF_GRAYED, 0, &format!("Host key {fingerprint}"))?;
+                    }
                     let paired = self.paired_menu(s)?;
                     let label = wide(&format!("Paired devices ({})", s.paired.len()));
                     // SAFETY: `paired` becomes owned by `menu`, which `show_menu` destroys.

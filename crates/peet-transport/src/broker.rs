@@ -264,7 +264,7 @@ impl BrokerEndpoint {
 
     /// A handle that keeps this endpoint alive and closes it gracefully when dropped.
     pub fn into_guard(self) -> crate::EndpointGuard {
-        crate::EndpointGuard::Iroh(self)
+        crate::EndpointGuard::Iroh(std::sync::Arc::new(self))
     }
 }
 

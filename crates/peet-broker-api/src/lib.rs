@@ -59,6 +59,16 @@ pub fn host_path(id: HostId) -> String {
     format!("{HOSTS}{}", id.0)
 }
 
+/// Prefix of [`host_by_key_path`].
+pub const HOST_KEYS: &str = "/v1/host-keys/";
+
+/// The path for looking a host up by its device key (64 hex digits). A viewer that pinned a
+/// host's key finds its current ID and state here, even after the host enrolled again under a
+/// new ID.
+pub fn host_by_key_path(key_hex: &str) -> String {
+    format!("{HOST_KEYS}{}", key_hex.to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceKind {

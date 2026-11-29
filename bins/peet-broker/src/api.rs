@@ -31,6 +31,7 @@ pub fn router(state: AppState) -> Router {
         .route(peet_broker_api::REGISTER, post(register))
         .route(peet_broker_api::HEARTBEAT, post(heartbeat))
         .route("/v1/hosts/{id}", get(host))
+        .route("/v1/host-keys/{key}", get(host_by_key))
         .with_state(state)
 }
 
@@ -232,12 +233,7 @@ async fn host(
     body: Bytes,
 ) -> ApiResult<HostInfo> {
     let signed = Signed::check(&method, &uri, &headers, body)?;
-    if !state.registry.is_registered(&signed.key) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "this device is not registered",
-        ));
-    }
+    caller_registered(&state, &signed)?;
     let id: HostId = id
         .parse()
         .map_err(|e: String| ApiError::new(StatusCode::BAD_REQUEST, e))?;
@@ -245,6 +241,51 @@ async fn host(
         .await?
         .filter(|d| d.kind == DeviceKind::Host)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("no host {id}")))?;
+    host_info(&state, device)
+}
+
+/// `GET /v1/host-keys/{key}`: like [`host`], by the host's device key.
+async fn host_by_key(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<HostInfo> {
+    let signed = Signed::check(&method, &uri, &headers, body)?;
+    caller_registered(&state, &signed)?;
+    let key = key.to_ascii_lowercase();
+    if peet_broker_api::unhex::<32>(&key).is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{key:?} is not a device key (64 hex digits)"),
+        ));
+    }
+    let lookup = key.clone();
+    let device = db(&state, move |db| db.device(&lookup))
+        .await?
+        .filter(|d| d.kind == DeviceKind::Host)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no host has that key"))?;
+    host_info(&state, device)
+}
+
+/// Lookups are for registered devices only, so IDs cannot be enumerated from outside.
+fn caller_registered(state: &AppState, signed: &Signed) -> Result<(), ApiError> {
+    if state.registry.is_registered(&signed.key) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this device is not registered",
+        ))
+    }
+}
+
+fn host_info(state: &AppState, device: crate::db::Device) -> ApiResult<HostInfo> {
+    let id = device
+        .host_id
+        .ok_or_else(|| anyhow::anyhow!("host {} has no ID", device.key))?;
     let key: [u8; 32] = peet_broker_api::unhex(&device.key)
         .ok_or_else(|| anyhow::anyhow!("bad key in the database: {}", device.key))?;
     let recent = crate::now_unix().saturating_sub(device.last_seen) <= ONLINE_WINDOW.as_secs();
@@ -384,6 +425,19 @@ mod tests {
         let (status, _) = viewer.call("GET", "/v1/hosts/12", "").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
+        // By key: the same answer; a viewer's key or a malformed one is not a host.
+        let by_key = peet_broker_api::host_by_key_path(&hex(&host.key()).to_ascii_uppercase());
+        let (status, body) = viewer.call("GET", &by_key, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"].as_u64(), Some(u64::from(id.0)));
+        let (status, _) = stranger.call("GET", &by_key, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let viewer_key = peet_broker_api::host_by_key_path(&hex(&viewer.key()));
+        let (status, _) = viewer.call("GET", &viewer_key, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = viewer.call("GET", "/v1/host-keys/abc", "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
         let (status, body) = host
             .call("POST", "/v1/heartbeat", r#"{"name":"renamed"}"#)
             .await;
@@ -486,6 +540,7 @@ mod tests {
         let info = viewer.host(id).await.unwrap();
         assert_eq!(info.key, host_key.public().to_string());
         assert!(info.online);
+        assert_eq!(viewer.host_by_key(host_key.public()).await.unwrap(), info);
 
         state
             .db

@@ -5,6 +5,10 @@
 //! for everything the host pushes back (video frames, cursor, statistics). The GUI viewer,
 //! the `peet` CLI and the MCP server all sit on this crate so they behave identically.
 
+pub mod config;
+pub mod known;
+mod route;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,14 +23,18 @@ use peet_proto::{
 };
 use peet_transport::password::{Confirmation, Exchange};
 use peet_transport::{
-    BrokerEndpoint, BrokerOptions, Closed, Connection, EndpointGuard, FramedRecv, FramedSend, Path,
-    TransportError,
+    Closed, Connection, EndpointGuard, FramedRecv, FramedSend, Path, TransportError,
 };
 use tokio::sync::{mpsc, oneshot};
 
+pub use config::{BrokerConfig, ClientConfig};
+pub use known::{KnownHost, KnownHosts};
 pub use peet_proto as proto;
-pub use peet_transport::broker_api::HostId;
-pub use peet_transport::{identity, DeviceKey, Path as ConnectionPath, PublicKey, RelayUrl};
+pub use peet_transport::broker_api::{HostId, HostInfo};
+pub use peet_transport::{
+    identity, is_tailscale_ip, DeviceKey, Path as ConnectionPath, PublicKey, RelayUrl,
+};
+pub use route::{lookup_hosts, lookup_id, register, TAILNET_FALLBACK};
 
 /// How often the client pings the host to measure round-trip time.
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -52,6 +60,54 @@ pub enum ConnectError {
     /// not be the computer it claims to be.
     #[error("the host did not prove it knows the password; it may not be the computer you meant")]
     HostUnproven,
+    /// The host presented a different key from the one pinned when this device first reached
+    /// it. Over the broker that is refused: the directory may be lying.
+    #[error(
+        "this is not the computer you connected to before: it presents key {} where {} was \
+         expected. If it was reinstalled, connect once over Tailscale, or forget it and connect \
+         again",
+        .presented.fingerprint(), .expected.fingerprint()
+    )]
+    WrongHost {
+        expected: PublicKey,
+        presented: PublicKey,
+    },
+    /// Reaching this target needs a broker, and none is configured.
+    #[error("connecting by ID needs a broker: set one in client.toml (`peet broker --url ...`)")]
+    NoBroker,
+    /// The broker's directory failed or refused.
+    #[error("broker: {0}")]
+    Broker(String),
+    /// This device is not registered with the broker, and registering failed (usually: no
+    /// enrolment token in the settings).
+    #[error("this device is not registered with {url} ({message}); add an enrolment token (`peet broker --token ...`)")]
+    NotRegistered { url: String, message: String },
+    /// No host has that ID (or, with `None`, that key) at the broker.
+    #[error("{}", match .0 { Some(id) => format!("no computer has ID {id}"), None => "the broker does not know this computer".to_string() })]
+    UnknownHost(Option<HostId>),
+    /// The broker says the host is not connected.
+    #[error("{name} ({id}) is offline")]
+    Offline { name: String, id: HostId },
+    /// `via` rules out every way to the host.
+    #[error("no way to reach the host: {0}")]
+    NoRoute(String),
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
+}
+
+impl ConnectError {
+    /// Whether trying again unchanged could work: a lost network might come back, but a
+    /// refusal or a wrong key will not fix itself.
+    pub fn is_final(&self) -> bool {
+        !matches!(
+            self,
+            Self::Resolve(_)
+                | Self::Transport(_)
+                | Self::Handshake(_)
+                | Self::Broker(_)
+                | Self::Offline { .. }
+        )
+    }
 }
 
 fn describe_methods(methods: &[AuthMethod]) -> String {
@@ -76,6 +132,29 @@ impl std::fmt::Debug for OnWaiting {
     }
 }
 
+/// Which way to reach a host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Via {
+    /// Tailscale when the host is on the tailnet and answers within
+    /// [`TAILNET_FALLBACK`], otherwise the broker.
+    #[default]
+    Auto,
+    Tailscale,
+    Broker,
+}
+
+impl std::str::FromStr for Via {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "tailscale" | "tailnet" => Ok(Self::Tailscale),
+            "broker" => Ok(Self::Broker),
+            _ => Err(format!("{s:?} is not auto, tailscale or broker")),
+        }
+    }
+}
+
 /// Options for [`connect`].
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
@@ -87,10 +166,16 @@ pub struct ConnectOptions {
     pub features: Vec<Feature>,
     /// The device key to present. `None` uses this user's client key ([`client_key`]).
     pub key: Option<Arc<DeviceKey>>,
-    /// The relay for [`Target::Device`]. Without one, a device target needs addresses.
-    pub relay: Option<RelayUrl>,
-    /// Send everything through the relay, never directly. For testing.
+    /// The broker: its directory finds hosts by ID, and its relay carries traffic when no
+    /// direct path works. The default comes from [`ClientConfig`]. Without one, only tailnet
+    /// targets and device keys with addresses work.
+    pub broker: Option<BrokerConfig>,
+    /// Through the broker, send everything through the relay, never directly. For testing.
     pub relay_only: bool,
+    /// Which way to go.
+    pub via: Via,
+    /// Check and record host keys in [`KnownHosts`] (the user's file). Off, nothing is pinned.
+    pub remember: bool,
     /// The host's password, for pairing with a host off the tailnet that does not know this
     /// device yet. Unused when the host already knows it.
     pub password: Option<String>,
@@ -109,8 +194,10 @@ impl Default for ConnectOptions {
             codecs: vec![Codec::H264],
             features: vec![Feature::Screenshot, Feature::Clipboard],
             key: None,
-            relay: None,
+            broker: ClientConfig::load_or_warn().broker,
             relay_only: false,
+            via: Via::Auto,
+            remember: true,
             password: None,
             request_access: false,
             on_waiting: None,
@@ -170,6 +257,9 @@ pub struct SessionInfo {
     pub host_key: Option<PublicKey>,
     /// The host's ID at its broker, when it has one.
     pub broker_id: Option<HostId>,
+    /// Reached through the broker with no key pinned from an earlier connection: show the
+    /// user the host key's fingerprint, so they can check it.
+    pub first_contact: bool,
 }
 
 /// Something the host pushed to us.
@@ -198,17 +288,20 @@ pub enum Event {
     EndedByHost(String),
 }
 
-/// Where to connect.
+/// Where to connect. Whichever form is given, [`connect`] uses what [`KnownHosts`] links to
+/// it: a computer saved by its tailnet address falls back to the broker, and one saved by ID
+/// goes over Tailscale when it can.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// A host on the tailnet (or loopback), over plain QUIC.
     Tailnet(SocketAddr),
-    /// A host's device key, over iroh: directly at `addrs` and through the relay in
-    /// [`ConnectOptions::relay`].
+    /// A host's device key, over iroh: directly at `addrs` and through the broker's relay.
     Device {
         key: PublicKey,
         addrs: Vec<SocketAddr>,
     },
+    /// A host's broker ID, looked up in the broker's directory.
+    Id(HostId),
 }
 
 impl std::fmt::Display for Target {
@@ -222,12 +315,14 @@ impl std::fmt::Display for Target {
                 }
                 Ok(())
             }
+            Self::Id(id) => write!(f, "ID {id}"),
         }
     }
 }
 
 /// Parses what a user typed into a [`Target`].
 ///
+/// - A broker ID: nine digits, with or without spaces or dashes (`535 615 184`).
 /// - A device key (64 hex digits, as `peet id` prints it), optionally followed by `@` and
 ///   comma-separated addresses to try directly: `KEY`, `KEY@192.168.1.5`,
 ///   `KEY@192.168.1.5:7736,10.0.0.2`. Addresses default to port 7736.
@@ -235,6 +330,9 @@ impl std::fmt::Display for Target {
 ///   the port to [`DEFAULT_PORT`]. MagicDNS names resolve through the system resolver.
 pub async fn resolve(target: &str) -> Result<Target, ConnectError> {
     let target = target.trim();
+    if let Ok(id) = target.parse::<HostId>() {
+        return Ok(Target::Id(id));
+    }
     let (head, addrs) = target.split_once('@').unwrap_or((target, ""));
     if let Ok(key) = head.parse::<PublicKey>() {
         let addrs = addrs
@@ -297,21 +395,29 @@ pub async fn finish_closing() {
 /// Connects and completes the handshake.
 pub async fn connect(target: &Target, opts: ConnectOptions) -> Result<Session, ConnectError> {
     let key = opts.key.clone().unwrap_or_else(client_key);
-    let (endpoint, connection) = match target {
-        Target::Tailnet(addr) => peet_transport::connect(*addr, &key).await?,
-        Target::Device { key: host, addrs } => {
-            let broker = BrokerOptions {
-                relay: opts.relay.clone(),
-                port: 0,
-                relay_only: opts.relay_only,
-            };
-            let endpoint = BrokerEndpoint::bind(&key, &broker, false).await?;
-            let addrs = if opts.relay_only { &[][..] } else { &addrs[..] };
-            let connection = endpoint.connect(*host, addrs).await?;
-            (endpoint.into_guard(), connection)
-        }
+    let mut known = if opts.remember {
+        KnownHosts::load()
+    } else {
+        KnownHosts::in_memory()
     };
+    let route::Dialled {
+        endpoint,
+        connection,
+        tailnet,
+        directory,
+        expect_key,
+        first_contact,
+    } = Box::pin(route::dial(target, &opts, &key, &known)).await?;
     let host_key = connection.peer_key();
+    if let (Some(expected), Some(presented)) = (expect_key, host_key) {
+        if expected != presented {
+            connection.close(0, b"wrong host");
+            return Err(ConnectError::WrongHost {
+                expected,
+                presented,
+            });
+        }
+    }
     let (mut send, mut recv) = peet_transport::open_bi(&connection, StreamKind::Control).await?;
     send.send(&ClientHello {
         protocol_version: PROTOCOL_VERSION,
@@ -323,13 +429,31 @@ pub async fn connect(target: &Target, opts: ConnectOptions) -> Result<Session, C
         pin: opts.pin.clone(),
     })
     .await?;
-    let info = match handshake(&connection, &mut send, &mut recv, &opts, &key, host_key).await {
+    let mut info = match Box::pin(handshake(
+        &connection,
+        &mut send,
+        &mut recv,
+        &opts,
+        &key,
+        host_key,
+    ))
+    .await
+    {
         Ok(info) => info,
         Err(err) => {
             connection.close(0, b"handshake ended");
             return Err(err);
         }
     };
+    info.first_contact = first_contact;
+    if info.broker_id.is_none() {
+        info.broker_id = directory.as_ref().map(|d| d.id);
+    }
+    if let Some(host_key) = info.host_key {
+        let broker_url = opts.broker.as_ref().map(|b| b.url.as_str());
+        let id = info.broker_id.zip(broker_url);
+        known.remember(host_key, &info.host_name, tailnet, id);
+    }
     tracing::info!(
         host = %info.host_name, %target, path = %info.path, ?info.codec, monitors = info.monitors.len(),
         host_key = %info.host_key.map_or_else(|| "none".to_string(), |k| k.fingerprint()),
@@ -386,6 +510,7 @@ async fn handshake(
                     path: connection.path(),
                     host_key,
                     broker_id: broker_id.map(HostId),
+                    first_contact: false,
                 });
             }
             ServerHello::Rejected { reason } => return Err(ConnectError::Rejected(reason)),
@@ -1005,6 +1130,18 @@ mod tests {
             panic!("localhost is a tailnet-style target");
         };
         assert_eq!(local.port(), 7735);
+    }
+
+    #[tokio::test]
+    async fn resolve_ids() {
+        assert_eq!(
+            resolve("535 615 184").await.unwrap(),
+            Target::Id(HostId(535_615_184))
+        );
+        assert_eq!(
+            resolve(" 535615184 ").await.unwrap(),
+            Target::Id(HostId(535_615_184))
+        );
     }
 
     #[tokio::test]

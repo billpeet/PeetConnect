@@ -735,7 +735,7 @@ stays contained. The MTU setting stays quinn-only; iroh manages its own.
 6. Authorisation: `Identity` variants, `paired.toml`, Tailscale pairing, SPAKE2 password with
    lockout, the accept prompt through the pipe and tray, paired-device management. Protocol v3.
    **Done 2026-11-28**, notes below.
-7. Viewer, CLI and MCP as above.
+7. Viewer, CLI and MCP as above. **Done 2026-11-30**, notes below.
 8. Installer page for broker URL and token (both install modes), docs, release 0.5.0.
 
 *Exit.* From DESKTOP-ER4U7GP, with the Tailscale path forced off, the viewer reaches FUTURA-GPC by
@@ -1193,6 +1193,117 @@ What the spike settled:
   - A denied key is refused for 10 minutes even if it then knows the password.
   - Password and PIN overlap. With a password set, the PIN adds little off the tailnet.
   - Binary size: spake2 0.4 brings curve25519-dalek 4 beside iroh's 5.
+
+*Work item 7 (2026-11-30)*: reaching hosts by ID.
+- **`client.toml`** (`peet_core::config`): `[broker] url` and `token`, in
+  `%LOCALAPPDATA%\PeetConnect` beside `client.key`, falling back to `%ProgramData%\PeetConnect`
+  for a per-machine install (item 8 writes that one). A file that exists but does not parse is an
+  error, never skipped. `ConnectOptions::broker` defaults to it; `ConnectOptions::relay` is gone
+  (the relay is the broker's URL).
+- **Registration.** A viewer registers lazily: the first lookup the broker refuses with 403
+  registers the device as a viewer (under the machine's name; the viewer, CLI and MCP share the
+  key), with the token from the settings, and tries again. Without a token that fails as
+  `ConnectError::NotRegistered`, naming `peet broker --token`.
+- **Broker route.** `GET /v1/host-keys/{key}` looks a host up by key (registered callers only,
+  like `/v1/hosts/{id}`). It finds a host that enrolled again under a new ID, gives online state
+  for hosts saved by tailnet address, and doubles as the registration check before a dial by key.
+  Redeployed on futura (the image is built from the working tree as before).
+- **Known hosts** (`peet_core::known`, `known_hosts.toml` beside `client.key`): one entry per
+  host key with its name, broker ID and broker, and last tailnet address. Written after every
+  successful connection by viewer, CLI and MCP alike, re-read before each write so two processes
+  do not lose each other's entries; an address or ID that moves to another key is taken from the
+  old entry. A broken file is left alone and not used. This is where the plan's "favourite holds
+  the host's ID and pinned key" lives: the viewer's favourites stay plain target strings, and the
+  known hosts link a tailnet address, an ID and a key to each other.
+- **Pinning.** Through the broker the host must present the pinned key: an ID whose directory key
+  differs, or a connection presenting another key, is `ConnectError::WrongHost` ("this is not the
+  computer you connected to before..."). Over Tailscale the tailnet vouches for the address, so a
+  new key there replaces the pin (a reinstalled host). An ID the directory no longer knows is
+  looked up by the pinned key, so a re-enrolled host is found under its new ID.
+- **Route** (`peet_core::route`). `Target` gains `Id(HostId)`; `resolve` takes nine digits with or
+  without spaces or dashes. With `Via::Auto`: if the target has a tailnet address (given, or linked
+  in the known hosts) and the broker could also reach it, Tailscale is tried when LocalAPI says the
+  peer is online (any non-Tailscale address is simply tried), with 3 s for the QUIC connection
+  (`TAILNET_FALLBACK`; the handshake, which may wait a minute for the accept prompt, is not
+  limited). Otherwise, or on failure, the broker: a lookup (by ID, or by the pinned key), refusing
+  an offline host at once (`ConnectError::Offline`) instead of waiting out the dial, then iroh
+  directly and through the relay. Handshake refusals over Tailscale do not fall back. `Via::Tailscale`
+  and `Via::Broker` force one path. `ConnectError::is_final` tells the viewer which errors not to
+  retry.
+- **One endpoint per process.** Broker sessions share one iroh endpoint per key and relay
+  (`route::shared_endpoint`, weak references; `EndpointGuard::Iroh` now holds an `Arc`), so the MCP
+  server's sessions to several hosts no longer displace each other on the relay. Separate processes
+  still do: iroh-relay 1.5 keeps the newest connection for a key active and parks the older one,
+  so the older process's relayed (not direct) traffic stops while the newer runs. A CLI command
+  run during a relayed viewer session can stall the viewer for its duration.
+- **CLI.** Global `--broker URL` (replacing `--relay`), `--via auto|tailscale|broker`,
+  `--relay-only` (no longer needs `--relay`). Every host argument and the MCP `host` property take
+  IDs and keys. `peet broker [--url U] [--token T] [--clear]` writes the user's client.toml and
+  registers (or shows the state). `peet hosts` lists the known hosts with ID, tailnet address,
+  fingerprint and the broker's online state. `peet id` prints the running host's broker ID (from
+  its control pipe) besides the keys; `peet id <host>` says when it was a first contact.
+- **Viewer.**
+  - The address box takes IDs (placeholder "Search, or type a tailnet name, IP or nine-digit
+    ID"); IDs are stored in one spelling (`535 615 184`), and settings saved under another are
+    merged on load.
+  - Home: the discovery thread asks the broker every 30 s about every known host. Those answers
+    count as peers for online dots (an online match wins over an offline one, so a computer off the
+    tailnet but reachable by the broker shows online), matched by ID, key, or tailnet address and
+    port. Known hosts the broker knows that no card shows get a card (by ID).
+  - A host that does not know this device: back on the home screen with the error, a password box
+    (when the host offers passwords) and "Ask to be let in" (when it offers the prompt). A wrong
+    password clears the box. While asking, the connecting card reads "Waiting for someone at
+    {host} to accept / They have a minute to answer", with Cancel.
+  - Session bar: the path in the stats pill ("Tailscale", "Direct", "Broker · direct", "Broker ·
+    relayed", updated every second), and on a first contact an amber "New computer · key b448
+    66f9 e59f" chip. The tray now shows "Host key b448 66f9 e59f" under the ID so the person there
+    can compare.
+  - `--password` (`PEET_PASSWORD`) and `--request-access` flags, mirroring the CLI; they made the
+    tests possible without sending input to this machine.
+  - The session thread waits for dropped endpoints to close before its runtime goes (iroh logged
+    "Endpoint dropped without calling close" at every session end), and so does `peet mcp` on exit.
+- **Stack.** `connect`'s future grew past the 1 MiB main-thread stack in debug builds of `peet mcp`
+  (a stack overflow on the first broker call). The dial and the handshake are boxed now.
+- **Verified on FUTURA-GPC**, the console host on 7745/7746 (password set, development tray) and
+  the production broker:
+  - Viewer, fresh known hosts, `--connect 535615184`: back home with "FUTURA-GPC M9 test does not
+    know this device yet (enter its password, or ask someone there to accept)", the password box
+    and "Ask to be let in". With `--request-access`: the waiting card; Accept in the tray (UI
+    Automation) started the session, "Broker · direct", with the "New computer" chip.
+  - CLI: the pinned ID without a password gave the hint; `--password` paired it (1.7 s, direct on
+    the LAN); then plain `id` worked (relayed at handshake time). `peet hosts` showed it online.
+  - After one `peet id 100.106.202.97:7745` (Tailscale), the ID went over Tailscale in 0.1 s;
+    `--via broker` with the tailnet address went direct through iroh; `--via tailscale` with the
+    ID went over Tailscale; `--via broker --relay-only` relayed.
+  - Tailnet address in the known hosts pointed at a dead port: the ID fell back to the broker,
+    4.3 s in all.
+  - Pinned key altered: `--via broker` with the ID refused with the wrong-host sentence; the
+    tailnet address over the broker got "the broker does not know this computer"; over Tailscale
+    the pin moved to the real key. An unused ID: "no computer has ID 123 456 789".
+  - MCP with `--via broker`: `peet_monitors` for "535 615 184" and for the tailnet address in one
+    server, sharing one endpoint, exited cleanly.
+  - Viewer home: the ID card online through the broker, an item 3 card saved by key linked to the
+    same host, duplicate spellings merged. A wrong password (`--password`) over the broker came
+    back with "wrong password" and an empty, focused password box.
+  - Unit tests: client.toml round trip and bad URL, known-hosts linking and moving and the broken
+    file, ID parsing, peer matching by ID, key and address with port, ID normalisation, the
+    host-key route and directory client.
+- **Not verified:**
+  - Anything across two machines: the M9 exit test is next, from DESKTOP-ER4U7GP with
+    Tailscale forced off.
+  - The tray's new key line on screen.
+  - Typing into the viewer's password box and clicking "Ask to be let in" (exercised through the
+    equivalent flags; the button only sets the flag and connects).
+  - A viewer whose device is not registered yet registering with a token (the test key was
+    already enrolled).
+- **Open:**
+  - The fingerprint shows after the first connection, not before it; with a password the PAKE
+    already stops an impostor, but with Accept the user only learns afterwards.
+  - Relay displacement between processes (above).
+  - A broker answer is trusted for "offline" and the dial is skipped; a host that has just started
+    can take 3 to 6 s to show online.
+  - The viewer reads client.toml at each connection and every 30 s; it has no settings screen for
+    the broker yet (item 8's installer writes the file).
 
 Clean-up when M9 lands: remove the `peet-relay-spike` folder on futura (the stack is already down)
 and the "PeetConnect iroh spike" firewall rule on FUTURA-GPC. Revoke the development token if it

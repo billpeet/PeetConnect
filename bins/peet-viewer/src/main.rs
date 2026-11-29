@@ -17,13 +17,22 @@ use clap::{Parser, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(name = "peet-viewer", version, about = "PeetConnect viewer")]
+#[allow(clippy::struct_excessive_bools)] // independent command-line switches
 struct Cli {
-    /// Host to connect to: MagicDNS name or Tailscale IP, with optional :port.
+    /// Host to connect to: a tailnet name or IP (optional :port), a nine-digit broker ID, or a
+    /// device key.
     #[arg(long, value_name = "HOST")]
     connect: Option<String>,
     /// PIN, if the host requires one.
     #[arg(long)]
     pin: Option<String>,
+    /// The host's password, if it does not know this device yet.
+    #[arg(long, env = "PEET_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+    /// If the host does not know this device, ask someone there to accept (first connection
+    /// only).
+    #[arg(long)]
+    request_access: bool,
     /// Monitor ID to show or capture; default is the primary.
     #[arg(long)]
     monitor: Option<u32>,
@@ -201,6 +210,7 @@ mod app {
     enum Field {
         Address,
         Pin,
+        Password,
         /// The name in the details panel.
         Name,
     }
@@ -240,6 +250,8 @@ mod app {
     #[derive(Debug, Clone)]
     struct SessionDefaults {
         pin: Option<String>,
+        password: Option<String>,
+        request_access: bool,
         monitor: Option<u32>,
         window: Option<String>,
         fps: u32,
@@ -260,6 +272,8 @@ mod app {
         };
         let defaults = SessionDefaults {
             pin: cli.pin.clone(),
+            password: cli.password.clone(),
+            request_access: cli.request_access,
             monitor: cli.monitor,
             window: cli.window.clone(),
             fps: cli.fps.unwrap_or(config.fps),
@@ -384,6 +398,14 @@ mod app {
         needs_pin: bool,
         /// The user opened the PIN box.
         pin_open: bool,
+        /// The host's password, typed after a host said it does not know this device.
+        password: String,
+        /// The last host asked for its password; the home screen shows the password box.
+        needs_password: bool,
+        /// The last host offered its accept prompt; the home screen offers to ask.
+        offer_accept: bool,
+        /// The next connection asks someone at the host to accept.
+        request_access: bool,
         /// The stream-quality popover is open.
         quality_open: bool,
         /// The details panel, when open.
@@ -436,6 +458,10 @@ mod app {
             cx: &mut Context<Self>,
         ) -> Self {
             let pending = initial_target.map(|t| (t.clone(), t));
+            let (password, request_access) = (
+                defaults.password.clone().unwrap_or_default(),
+                defaults.request_access,
+            );
             Self {
                 mode,
                 screen: Screen::Home,
@@ -452,6 +478,10 @@ mod app {
                 field: Field::Address,
                 needs_pin: false,
                 pin_open: false,
+                password,
+                needs_password: false,
+                offer_accept: false,
+                request_access,
                 quality_open: false,
                 panel: None,
                 name_edit: String::new(),
@@ -487,10 +517,21 @@ mod app {
                 self.pending = Some((target, name));
                 return;
             };
-            let target = target.trim().to_string();
+            let mut target = target.trim().to_string();
             if target.is_empty() {
                 return;
             }
+            // One spelling per ID, so recents and names do not split over spaces.
+            if let Ok(id) = target.parse::<peet_core::HostId>() {
+                target = id.to_string();
+            }
+            // A name that is only the typed ID becomes the ID's spelling too, so the host's own
+            // name replaces it once connected (see `adopt_host_name`).
+            let name = if name.parse::<peet_core::HostId>().is_ok() {
+                target.clone()
+            } else {
+                name
+            };
             let (win_tx, win_rx) = channel::<isize>();
             let _ = win_tx.send(hwnd);
             let shared = Arc::new(RemoteShared::default());
@@ -498,6 +539,8 @@ mod app {
             self.last_error = None;
             self.last_clipboard = None;
             self.needs_pin = false;
+            self.needs_password = false;
+            self.offer_accept = false;
             self.session_target = (target.clone(), self.config.display_name(&target, &name));
             self.config.record_recent(&target, &name);
             self.quality_open = false;
@@ -516,6 +559,8 @@ mod app {
                     } else {
                         Some(self.pin.clone())
                     },
+                    password: (!self.password.is_empty()).then(|| self.password.clone()),
+                    request_access: std::mem::take(&mut self.request_access),
                     monitor: self.defaults.monitor,
                     window: self.defaults.window.clone(),
                     fps: self.defaults.fps,
@@ -537,6 +582,11 @@ mod app {
                         status.connected = false;
                         status.message = message;
                         status.rejected = rejected;
+                        if let Some(peet_core::ConnectError::AuthRequired { methods, .. }) =
+                            err.downcast_ref::<peet_core::ConnectError>()
+                        {
+                            status.auth_methods = Some(methods.clone());
+                        }
                     }
                     shared.finished.store(true, Ordering::Relaxed);
                 });
@@ -586,9 +636,25 @@ mod app {
                 if reason == RejectReason::PinIncorrect {
                     self.pin.clear();
                 }
-                self.address = target;
+                self.address.clone_from(&target);
                 self.field = Field::Pin;
                 self.needs_pin = true;
+            }
+            // A host that does not know this device: offer its ways in. A wrong password
+            // clears the box for another try.
+            if let Some(methods) = &status.auth_methods {
+                self.address.clone_from(&target);
+                self.offer_accept = methods.contains(&peet_proto::AuthMethod::Accept);
+                if methods.contains(&peet_proto::AuthMethod::Password) {
+                    self.needs_password = true;
+                    self.field = Field::Password;
+                }
+            }
+            if status.rejected == Some(RejectReason::PasswordIncorrect) {
+                self.password.clear();
+                self.address = target;
+                self.needs_password = true;
+                self.field = Field::Password;
             }
             self.screen = Screen::Home;
             self.status = String::new();
@@ -696,8 +762,9 @@ mod app {
                             String::new()
                         };
                         format!(
-                            "{}  |  {monitor}  |  {}x{}  |  {:.0} fps (host {})  |  {} kbit/s  |  decode {:.2} ms{rtt}{skipped}",
+                            "{}  |  {}  |  {monitor}  |  {}x{}  |  {:.0} fps (host {})  |  {} kbit/s  |  decode {:.2} ms{rtt}{skipped}",
                             s.host_name,
+                            s.path,
                             s.frame_size.0,
                             s.frame_size.1,
                             s.fps,
@@ -804,7 +871,8 @@ mod app {
                 "tab" => {
                     self.field = match self.field {
                         Field::Address if self.pin_visible() => Field::Pin,
-                        Field::Pin => Field::Address,
+                        Field::Address | Field::Pin if self.password_visible() => Field::Password,
+                        Field::Pin | Field::Password => Field::Address,
                         other => other,
                     };
                 }
@@ -844,6 +912,7 @@ mod app {
             match self.field {
                 Field::Address => &mut self.address,
                 Field::Pin => &mut self.pin,
+                Field::Password => &mut self.password,
                 Field::Name => &mut self.name_edit,
             }
         }
@@ -1225,20 +1294,55 @@ mod app {
             self.pin_open || self.needs_pin || !self.pin.is_empty()
         }
 
+        /// The home screen's computers: favourites, recents, then computers this device has
+        /// reached that the broker knows and neither list shows (by ID).
+        fn computers(&self, broker_peers: &[home::Peer]) -> Vec<home::Saved> {
+            let mut out = self.config.computers();
+            for peer in broker_peers {
+                if !out.iter().any(|s| peer.matches(&s.target)) {
+                    out.push(home::Saved {
+                        target: peer.target.clone(),
+                        name: peer.name.clone(),
+                        when: 0,
+                    });
+                }
+            }
+            out
+        }
+
+        fn password_visible(&self) -> bool {
+            self.needs_password || !self.password.is_empty()
+        }
+
+        /// Connects to the address box's host again, asking someone there to accept.
+        fn ask_to_be_let_in(&mut self) {
+            self.request_access = true;
+            self.connect_typed();
+        }
+
         /// Hosts the search box narrows to: (target, discovered or saved name). Saved hosts
         /// first, then the rest of the tailnet.
         fn search_matches(&self, query: &str) -> Vec<(String, String)> {
-            let (peers, this_device) = self
+            let (peers, this_device, broker_peers) = self
                 .discovery
                 .lock()
-                .map(|d| (d.peers.clone(), d.this_device.clone()))
+                .map(|d| {
+                    (
+                        d.peers.clone(),
+                        d.this_device.clone(),
+                        d.broker_peers.clone(),
+                    )
+                })
                 .unwrap_or_default();
+            let known: Vec<home::Peer> = peers
+                .iter()
+                .cloned()
+                .chain(this_device)
+                .chain(broker_peers.iter().cloned())
+                .collect();
             let mut out: Vec<(String, String)> = Vec::new();
-            for s in self.config.computers() {
-                let peer = peers
-                    .iter()
-                    .chain(this_device.iter())
-                    .find(|p| p.matches(&s.target));
+            for s in self.computers(&broker_peers) {
+                let peer = home::find_peer(&known, &s.target);
                 let base = peer.map_or(s.name.as_str(), |p| p.name.as_str());
                 let shown = self.config.display_name(&s.target, base);
                 let dns = peer.map_or("", |p| p.dns_name.as_str());
@@ -1696,9 +1800,10 @@ mod app {
             let value = match field {
                 Field::Address => &self.address,
                 Field::Pin => &self.pin,
+                Field::Password => &self.password,
                 Field::Name => &self.name_edit,
             };
-            let shown = if field == Field::Pin {
+            let shown = if matches!(field, Field::Pin | Field::Password) {
                 "•".repeat(value.chars().count())
             } else {
                 value.clone()
@@ -1724,7 +1829,9 @@ mod app {
             };
             let border = if active {
                 ui::color::ACCENT
-            } else if field == Field::Pin && self.needs_pin {
+            } else if (field == Field::Pin && self.needs_pin)
+                || (field == Field::Password && self.needs_password && self.password.is_empty())
+            {
                 ui::color::ERROR
             } else {
                 ui::color::BORDER2
@@ -1888,7 +1995,7 @@ mod app {
             cx: &mut Context<Self>,
         ) -> Option<gpui::AnyElement> {
             let Panel { target, base } = self.panel.clone()?;
-            let peer = peers.iter().find(|p| p.matches(&target));
+            let peer = home::find_peer(peers, &target);
             let thumb = self.thumbs.get(&target, window);
             let renamed = self.config.names.contains_key(&target);
             let pinned = self.config.is_favourite(&target);
@@ -2161,7 +2268,7 @@ mod app {
         }
 
         fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-            let (peers, this_device, disc_error, loaded) = self
+            let (peers, this_device, disc_error, loaded, broker_peers) = self
                 .discovery
                 .lock()
                 .map(|d| {
@@ -2170,21 +2277,28 @@ mod app {
                         d.this_device.clone(),
                         d.error.clone(),
                         d.ever_loaded,
+                        d.broker_peers.clone(),
                     )
                 })
                 .unwrap_or_default();
-            // Saved hosts can be this machine; the tailnet list never shows it.
-            let known: Vec<home::Peer> = peers.iter().cloned().chain(this_device).collect();
+            // Saved hosts can be this machine; the tailnet list never shows it. Computers the
+            // broker knows count too, for their online state.
+            let known: Vec<home::Peer> = peers
+                .iter()
+                .cloned()
+                .chain(this_device)
+                .chain(broker_peers.iter().cloned())
+                .collect();
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             let query = self.address.trim().to_string();
 
             // Saved hosts as cards, the rest of the tailnet as rows; the search box filters both.
-            let computers = self.config.computers();
+            let computers = self.computers(&broker_peers);
             let mut cards = Vec::new();
             for (i, s) in computers.iter().enumerate() {
-                let peer = known.iter().find(|p| p.matches(&s.target));
+                let peer = home::find_peer(&known, &s.target);
                 let base = peer.map_or(s.name.as_str(), |p| p.name.as_str());
                 let shown = self.config.display_name(&s.target, base);
                 let dns = peer.map_or("", |p| p.dns_name.as_str());
@@ -2212,6 +2326,22 @@ mod app {
                     .w(px(130.0))
                     .flex_none()
             });
+            let password_box = self.password_visible().then(|| {
+                self.text_box("password", Field::Password, "Password", Some("lock"), cx)
+                    .w(px(170.0))
+                    .flex_none()
+            });
+            let ask_button = self.offer_accept.then(|| {
+                Self::chip(
+                    ("ask-accept", 0),
+                    "Ask to be let in".into(),
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.ask_to_be_let_in();
+                        cx.notify();
+                    }),
+                )
+            });
             let header = div()
                 .flex()
                 .items_center()
@@ -2236,7 +2366,7 @@ mod app {
                     self.text_box(
                         "address",
                         Field::Address,
-                        "Search, or type a MagicDNS name or Tailscale IP",
+                        "Search, or type a tailnet name, IP or nine-digit ID",
                         Some("search"),
                         cx,
                     )
@@ -2245,6 +2375,8 @@ mod app {
                     .child(ui::kbd("Enter")),
                 )
                 .children(pin_box)
+                .children(password_box)
+                .children(ask_button)
                 .when(!self.pin_visible(), |h| {
                     h.child(
                         ui::icon_button("pin-toggle", "lock", 15.0, false)
@@ -2744,7 +2876,35 @@ mod app {
                     .child(format!("{:.0} fps", s.fps))
                     .child(vsep())
                     .child(format!("{:.1} Mbit/s", f64::from(s.kbps) / 1000.0));
+                if !s.path.is_empty() {
+                    pill = pill.child(vsep()).child(s.path.clone());
+                }
                 left = left.child(pill);
+                if let Some(fingerprint) = &s.first_contact {
+                    left = left.child(
+                        div()
+                            .id("first-contact")
+                            .flex_none()
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .bg(ui::rgba_a(ui::color::AMBER, 0.12))
+                            .border_1()
+                            .border_color(ui::rgba_a(ui::color::AMBER, 0.35))
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .text_color(rgb(ui::color::AMBER))
+                            .tooltip(ui::tooltip(
+                                "First connection to this computer through the broker. Check \
+                                 that its tray shows the same key."
+                                    .to_string(),
+                                None,
+                            ))
+                            .child(format!("New computer · key {fingerprint}")),
+                    );
+                }
             } else {
                 left = left.child(
                     div()
@@ -3109,10 +3269,15 @@ mod app {
             // a way out.
             let overlay = session_status.clone().filter(|s| !s.connected).map(|s| {
                 let name = &self.session_target.1;
-                let heading = if s.reconnecting {
-                    format!("Reconnecting to {name}")
+                let (heading, detail) = if let Some(host) = &s.waiting {
+                    (
+                        format!("Waiting for someone at {host} to accept"),
+                        "They have a minute to answer.".to_string(),
+                    )
+                } else if s.reconnecting {
+                    (format!("Reconnecting to {name}"), s.message.clone())
                 } else {
-                    format!("Connecting to {name}")
+                    (format!("Connecting to {name}"), s.message.clone())
                 };
                 div()
                     .absolute()
@@ -3121,7 +3286,7 @@ mod app {
                     .items_center()
                     .justify_center()
                     .bg(rgba(0x0000_0099))
-                    .child(Self::overlay_card(heading, s.message).child(Self::chip(
+                    .child(Self::overlay_card(heading, detail).child(Self::chip(
                         ("overlay", 0),
                         "Cancel".into(),
                         false,

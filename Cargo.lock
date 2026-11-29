@@ -5292,6 +5292,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "gethostname",
+ "peet-control",
  "peet-core",
  "peet-input",
  "peet-proto",
@@ -5384,9 +5385,12 @@ version = "0.4.3"
 dependencies = [
  "gethostname",
  "peet-proto",
+ "peet-tailscale",
  "peet-transport",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
+ "toml 1.2.1+spec-1.1.0",
  "tracing",
 ]
 
