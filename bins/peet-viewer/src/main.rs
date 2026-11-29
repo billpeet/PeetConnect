@@ -33,6 +33,10 @@ struct Cli {
     /// only).
     #[arg(long)]
     request_access: bool,
+    /// How to reach hosts: `auto` (Tailscale when it answers, otherwise the broker),
+    /// `tailscale` or `broker`. For testing.
+    #[arg(long, default_value = "auto")]
+    via: peet_core::Via,
     /// Monitor ID to show or capture; default is the primary.
     #[arg(long)]
     monitor: Option<u32>,
@@ -252,6 +256,7 @@ mod app {
         pin: Option<String>,
         password: Option<String>,
         request_access: bool,
+        via: peet_core::Via,
         monitor: Option<u32>,
         window: Option<String>,
         fps: u32,
@@ -274,6 +279,7 @@ mod app {
             pin: cli.pin.clone(),
             password: cli.password.clone(),
             request_access: cli.request_access,
+            via: cli.via,
             monitor: cli.monitor,
             window: cli.window.clone(),
             fps: cli.fps.unwrap_or(config.fps),
@@ -561,6 +567,7 @@ mod app {
                     },
                     password: (!self.password.is_empty()).then(|| self.password.clone()),
                     request_access: std::mem::take(&mut self.request_access),
+                    via: self.defaults.via,
                     monitor: self.defaults.monitor,
                     window: self.defaults.window.clone(),
                     fps: self.defaults.fps,

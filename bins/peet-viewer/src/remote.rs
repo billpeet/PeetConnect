@@ -374,6 +374,7 @@ pub struct SessionConfig {
     pub password: Option<String>,
     /// If the host does not know this device, ask someone there to accept.
     pub request_access: bool,
+    pub via: peet_core::Via,
     pub monitor: Option<u32>,
     /// Window to show on the first connection: id or title substring.
     pub window: Option<String>,
@@ -494,6 +495,7 @@ async fn session(
         pin: config.pin.clone(),
         password: config.password.clone(),
         request_access: config.request_access,
+        via: config.via,
         on_waiting: Some(peet_core::OnWaiting(Arc::new(move |host: &str| {
             waiting.status.lock().expect("status poisoned").waiting = Some(host.to_string());
         }))),

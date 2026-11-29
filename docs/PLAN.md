@@ -1305,6 +1305,30 @@ What the spike settled:
   - The viewer reads client.toml at each connection and every 30 s; it has no settings screen for
     the broker yet (item 8's installer writes the file).
 
+*Exit test (2026-11-30)*, from DESKTOP-ER4U7GP (office) to the FUTURA-GPC console host on
+7745/7746 (home; password set, development tray, UPnP on, which mapped 121.200.13.130:7746),
+through the production broker. Release builds of `peet` and `peet-viewer` in `C:\PeetConnect\m9`
+on the office machine. Its new client key (`1980 d0ce 4e6c`) was enrolled with a token made for the
+test and revoked straight after; the token is not in its client.toml. The viewer gained `--via` for
+this. Every connection below used `--via broker` unless it says Tailscale.
+- **Password:** by ID with nothing: "does not know this device yet"; with the password: paired,
+  1.3 s, direct to the mapped port, flagged as a first contact. Then no prompt, relayed at
+  handshake time; `--relay-only` relayed. A 1920x1080 screenshot (1.4 MB) took 2.6 s and 1.7 s
+  relayed.
+- **Accept:** unpaired on the host, then `--request-access` from the office printed "Waiting for
+  someone at FUTURA-GPC M9 test to accept..."; Always allow in the tray (UI Automation) admitted it
+  directly and paired it (`paired_by = "accept"`). Then no prompt, also relay-only.
+- **Tailscale:** unpaired, known hosts deleted. One `peet id 100.106.202.97:7745` over Tailscale
+  paired it and pinned the key; by ID through the broker it then connected with no prompt and no
+  first-contact flag; relay-only too; Auto by ID chose Tailscale.
+- **Wrong key:** the office's pinned key altered: refused with the wrong-host sentence.
+- **Viewer:** started in the office desktop session (a scheduled task with `/it`, since SSH sessions
+  have no desktop), `--connect 535615184 --via broker`: connected relayed, D3D11 decoding 1080p, and
+  the session bar read "Broker · direct", 8 ms, a few seconds later.
+- **Not met: the service worker registering again after a session switch.** Neither machine's
+  user is an administrator, so the service cannot be installed; this joins the M4 and M7 service
+  checks that wait for one.
+
 Clean-up when M9 lands: remove the `peet-relay-spike` folder on futura (the stack is already down)
 and the "PeetConnect iroh spike" firewall rule on FUTURA-GPC. Revoke the development token if it
 is no longer wanted.
