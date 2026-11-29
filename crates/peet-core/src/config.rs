@@ -220,8 +220,8 @@ mod tests {
         ));
         assert_eq!(ClientConfig::read(&dir.join("missing.toml")).unwrap(), None);
         // This user made the file, so it would not count as machine-wide settings.
-        assert!(!owned_by_administrators(&path));
-        // %ProgramData% itself belongs to SYSTEM.
+        // %ProgramData% itself belongs to SYSTEM. (Whether a file the test makes counts
+        // depends on who runs it: an elevated runner's files belong to Administrators.)
         #[cfg(windows)]
         assert!(owned_by_administrators(
             peet_transport::identity::machine_dir()
