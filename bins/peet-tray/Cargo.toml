@@ -11,11 +11,10 @@ rust-version.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 peet-control.workspace = true
+peet-update.workspace = true
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-peet-update.workspace = true
-serde_json.workspace = true
 windows.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

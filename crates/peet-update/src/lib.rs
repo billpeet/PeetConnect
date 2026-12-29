@@ -1,46 +1,158 @@
-//! PeetConnect's updater: shared by the tray (per-user installs), the service (per-machine
-//! installs) and `peet update`.
+//! PeetConnect's updater, for every program that can keep a computer up to date.
 //!
-//! Every GitHub release carries `latest.json` and `latest.json.sig`, an ed25519 signature over
-//! the exact bytes of `latest.json` made with the key behind `packaging/update-key.pub`. A
-//! manifest is accepted only if the signature verifies and its version is newer than ours, so an
-//! older signed manifest cannot be replayed. The installer it names must then match the
-//! manifest's SHA-256 and size; it is held open while it is checked and launched, so it cannot be
-//! swapped in between.
+//! Every release carries `latest.json` and `latest.json.sig`, an ed25519 signature over the exact
+//! bytes of `latest.json` made with the key behind `packaging/update-key.pub`. A manifest is
+//! accepted only if the signature verifies and its version is newer than ours, so an older signed
+//! manifest cannot be replayed. The package it names must then match the manifest's SHA-256 and
+//! size.
 //!
-//! The policy around this (when to check, what "idle" means, who launches the installer) lives
-//! with the callers; see docs/PACKAGING.md.
+//! There are two channels: stable is the newest release somebody published, canary a build of
+//! every push to master. [`offer`] says what a channel's manifest means to an installed copy.
+//!
+//! - [`store`]: what is kept on disk and shared between programs: settings, state, the download
+//! - [`worker`]: when to check, download and install, in whichever program holds the lock
+//! - [`apply`]: installs a package from outside the programs it replaces, and puts the old
+//!   version back if the new host does not start
+//!
+//! See docs/PACKAGING.md.
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+pub mod apply;
+#[cfg(any(windows, target_os = "linux"))]
+mod download;
+#[cfg_attr(windows, path = "http/windows.rs")]
+#[cfg_attr(not(windows), path = "http/linux.rs")]
+#[cfg(any(windows, target_os = "linux"))]
 mod http;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+pub mod store;
+#[cfg_attr(windows, path = "system/windows.rs")]
+#[cfg_attr(not(windows), path = "system/linux.rs")]
+#[cfg(any(windows, target_os = "linux"))]
 mod system;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod worker;
 
-#[cfg(windows)]
-pub use system::{
-    blockers, check, download, installation, launch, processes, Blocker, InstallProcess,
-    Installation, Scope, Silence, Verified,
-};
+#[cfg(any(windows, target_os = "linux"))]
+pub use download::{check, download, Offered, Verified};
+#[cfg(any(windows, target_os = "linux"))]
+pub use system::*;
 
-/// Where clients look for the newest published release. GitHub serves the newest release that
-/// is neither a draft nor a pre-release here.
-pub const MANIFEST_URL: &str =
-    "https://github.com/billpeet/PeetConnect/releases/latest/download/latest.json";
+/// Where the releases are.
+const RELEASES: &str = "https://github.com/billpeet/PeetConnect/releases";
 
-/// Overrides [`MANIFEST_URL`] (for testing against a local server; plain `http://` is allowed
-/// then). The signature is still required, so this cannot be used to push an unsigned build.
+/// Overrides where the manifest is (for testing against a local server; plain `http://` is
+/// allowed then). `{channel}` in it becomes the channel's name. The signature is still required,
+/// so this cannot be used to push an unsigned build.
 pub const MANIFEST_URL_ENV: &str = "PEETCONNECT_UPDATE_MANIFEST";
 
-/// The release signing key, base64 of the raw 32-byte ed25519 public key.
-const PUBLIC_KEY: &str = include_str!("../../../packaging/update-key.pub");
+/// The release signing key, base64 of the raw 32-byte ed25519 public key. Builds for testing
+/// the updater itself trust a key of their own instead; the tests fail in such a build.
+const PUBLIC_KEY: &str = match option_env!("PEETCONNECT_TEST_UPDATE_KEY") {
+    Some(key) => key,
+    None => include_str!("../../../packaging/update-key.pub"),
+};
 
 /// The version of this build.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Whom a copy is installed for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// One user, who can update it: `%LOCALAPPDATA%\\Programs\\PeetConnect`, or
+    /// `~/.local/opt/peetconnect`.
+    User,
+    /// Everyone on a Windows computer, updated by the service: `%ProgramFiles%\\PeetConnect`.
+    Machine,
+}
+
+/// The installed copy a program belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installation {
+    pub scope: Scope,
+    pub dir: std::path::PathBuf,
+}
+
+/// Which builds a computer gets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// Releases published by hand.
+    #[default]
+    Stable,
+    /// Every push to master, as soon as it is built.
+    Canary,
+}
+
+impl Channel {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Canary];
+
+    /// The channel a version was built for: canaries are `1.2.3-canary.45`.
+    pub fn of(version: &str) -> Self {
+        if version.contains("-canary.") {
+            Self::Canary
+        } else {
+            Self::Stable
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Canary => "canary",
+        }
+    }
+
+    /// As a title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Canary => "Canary",
+        }
+    }
+
+    /// Where the channel's manifest is. GitHub serves the newest release that is neither a draft
+    /// nor a pre-release as `latest`; `canary` is a fixed pre-release that CI points at the
+    /// newest build.
+    pub fn manifest_url(self) -> String {
+        if let Some(url) = std::env::var(MANIFEST_URL_ENV)
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+        {
+            return url.replace("{channel}", self.name());
+        }
+        match self {
+            Self::Stable => format!("{RELEASES}/latest/download/latest.json"),
+            Self::Canary => format!("{RELEASES}/download/canary/latest.json"),
+        }
+    }
+}
+
+impl std::str::FromStr for Channel {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(text.trim()))
+            .with_context(|| format!("{text} is not a channel; there are stable and canary"))
+    }
+}
+
+/// The page that lists a version's changes and downloads.
+pub fn release_page(version: &str) -> String {
+    let prefix = match Channel::of(version) {
+        Channel::Stable => "v",
+        Channel::Canary => "canary-v",
+    };
+    format!("{RELEASES}/tag/{prefix}{version}")
+}
 
 /// `latest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,11 +162,18 @@ pub struct Manifest {
     pub published: String,
     /// Release page.
     pub notes: String,
-    pub installer: InstallerInfo,
+    /// Absent in releases from before there were channels, which are all stable.
+    #[serde(default)]
+    pub channel: Channel,
+    /// The Windows installer. Its name is what versions up to 0.5 look for.
+    pub installer: Package,
+    /// The Linux download, a `.tar.gz`.
+    #[serde(default)]
+    pub linux: Option<Package>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallerInfo {
+pub struct Package {
     pub url: String,
     /// Lowercase hex.
     pub sha256: String,
@@ -62,18 +181,61 @@ pub struct InstallerInfo {
 }
 
 impl Manifest {
-    /// File name the installer is stored under while staged.
-    pub fn installer_file_name(&self) -> String {
-        format!("PeetConnect-{}-setup.exe", self.version)
+    /// The package for this system, if the release has one.
+    pub fn package(&self) -> Option<&Package> {
+        if cfg!(windows) {
+            Some(&self.installer)
+        } else {
+            self.linux.as_ref()
+        }
+    }
+
+    /// File name the package is stored under while staged.
+    pub fn file_name(&self) -> String {
+        let version = &self.version;
+        if cfg!(windows) {
+            format!("PeetConnect-{version}-setup.exe")
+        } else {
+            format!("PeetConnect-{version}-linux-x64.tar.gz")
+        }
     }
 }
 
-/// The URL clients fetch the manifest from: [`MANIFEST_URL`] unless [`MANIFEST_URL_ENV`] is set.
-pub fn manifest_url() -> String {
-    std::env::var(MANIFEST_URL_ENV)
-        .ok()
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| MANIFEST_URL.to_string())
+/// What a channel's newest release means to an installed version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Nothing newer.
+    Current,
+    /// Install it.
+    Update,
+    /// A canary going back to stable, whose newest release is older than what the canary was
+    /// built on. The next stable release ends the wait.
+    WaitForStable,
+}
+
+/// Whether `current` should move to `candidate`, on the `selected` channel.
+///
+/// Versions only go up, with one exception: a canary going back to stable may go down to the
+/// release it was built on (`0.5.1-canary.7` to `0.5.0`), and no further, so an old release
+/// cannot be played back to it.
+pub fn offer(current: &str, selected: Channel, candidate: &str) -> Offer {
+    if is_newer(candidate, current) {
+        return Offer::Update;
+    }
+    if selected == Channel::Stable && Channel::of(current) == Channel::Canary {
+        if let (Some(candidate), Some(mut base)) =
+            (Version::parse(candidate), Version::parse(current))
+        {
+            base.pre.clear();
+            base.core[2] = base.core[2].saturating_sub(1);
+            return if candidate.pre.is_empty() && candidate >= base {
+                Offer::Update
+            } else {
+                Offer::WaitForStable
+            };
+        }
+    }
+    Offer::Current
 }
 
 /// The trusted public key compiled into this build.
@@ -101,15 +263,12 @@ pub fn verify_manifest(text: &[u8], signature: &str, key: &[u8]) -> Result<Manif
         "the update manifest has an invalid version {:?}",
         manifest.version
     );
-    anyhow::ensure!(
-        manifest.installer.sha256.len() == 64
-            && manifest
-                .installer
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit()),
-        "the update manifest has an invalid SHA-256"
-    );
+    for package in std::iter::once(&manifest.installer).chain(&manifest.linux) {
+        anyhow::ensure!(
+            package.sha256.len() == 64 && package.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "the update manifest has an invalid SHA-256"
+        );
+    }
     Ok(manifest)
 }
 
@@ -195,25 +354,35 @@ impl Ord for Version {
     }
 }
 
-/// What an updater is doing, for display. The tray keeps it in memory for a per-user install;
-/// the service writes it to `%ProgramData%\PeetConnect\update.json` for the tray to read.
+/// What the updater is doing, for display.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Status {
     /// No check has finished yet.
     #[default]
     Unknown,
+    Checking,
     UpToDate {
         /// Unix seconds of the last successful check.
         checked: u64,
     },
+    /// Back to stable, once there is a release this version can go to.
+    WaitingForStable,
+    /// Found, and not downloaded because the connection is metered.
+    Available {
+        version: String,
+    },
     Downloading {
         version: String,
+        #[serde(default)]
+        done: u64,
+        #[serde(default)]
+        total: u64,
     },
     /// Downloaded and verified; waiting until nothing is in use, or for someone to install it.
     Ready {
         version: String,
-        /// Installs by itself once idle. False with notify-only switched on.
+        /// Installs by itself once idle. False with automatic installs switched off.
         automatic: bool,
         /// Unix seconds since when it has been waiting.
         since: u64,
@@ -224,11 +393,67 @@ pub enum Status {
     Installing {
         version: String,
     },
+    /// The files are in place; programs still running are the old version until they restart.
+    Installed {
+        version: String,
+    },
     Failed {
         message: String,
         /// Unix seconds of the first failure in a row.
         since: u64,
+        /// It was installed, did not work, and the version before is back.
+        #[serde(default)]
+        went_back: bool,
     },
+}
+
+impl Status {
+    /// One line for a menu or panel, or `None` when there is nothing to say.
+    pub fn line(&self) -> Option<String> {
+        Some(match self {
+            Self::Unknown | Self::UpToDate { .. } => return None,
+            Self::Checking => "Checking for updates…".into(),
+            Self::WaitingForStable => "Moves to Stable with its next release".into(),
+            Self::Available { version } => {
+                format!("PeetConnect {version} is available (metered connection)")
+            }
+            Self::Downloading {
+                version,
+                done,
+                total,
+            } if *total > 0 => format!(
+                "Downloading PeetConnect {version}… {}%",
+                (done * 100 / total).min(100)
+            ),
+            Self::Downloading { version, .. } => format!("Downloading PeetConnect {version}…"),
+            Self::Ready {
+                version,
+                automatic: true,
+                waiting_for,
+                ..
+            } => {
+                if waiting_for.is_empty() {
+                    format!("PeetConnect {version} installs shortly")
+                } else {
+                    format!(
+                        "PeetConnect {version} installs when {} closes",
+                        waiting_for.join(" and ")
+                    )
+                }
+            }
+            Self::Ready { version, .. } => format!("PeetConnect {version} is ready to install"),
+            Self::Installing { version } => format!("Installing PeetConnect {version}…"),
+            Self::Installed { version } => {
+                format!("PeetConnect {version} is installed; restart to use it")
+            }
+            Self::Failed {
+                message,
+                went_back: true,
+                ..
+            } => message.clone(),
+            Self::Failed { message, .. } => format!("Update failed: {message}"),
+        })
+    }
 }
 
 /// Current time in Unix seconds.
@@ -239,7 +464,6 @@ pub fn now_unix() -> u64 {
 }
 
 /// Lowercase hex of `bytes`.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, b| {
@@ -250,7 +474,6 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Rejects anything but `https://` (and `http://` when the manifest URL was overridden for
 /// testing).
-#[cfg_attr(not(windows), allow(dead_code))]
 fn check_scheme(url: &str) -> Result<()> {
     if url.starts_with("https://") {
         return Ok(());
@@ -310,10 +533,8 @@ mod tests {
         let manifest = verify_manifest(MANIFEST.as_bytes(), &signature, &key).unwrap();
         assert_eq!(manifest.version, "0.2.0");
         assert_eq!(manifest.installer.size, 9_028_820);
-        assert_eq!(
-            manifest.installer_file_name(),
-            "PeetConnect-0.2.0-setup.exe"
-        );
+        assert_eq!(manifest.channel, Channel::Stable);
+        assert_eq!(manifest.linux, None);
     }
 
     #[test]
@@ -332,6 +553,37 @@ mod tests {
         let signature = "hwL+FJJfQI4G/rsQkjS2BbkAlE1TryjgczNpmq9MHDWmnTi/dms3WXe8chliCjgLgURoBFF4PLVEnvica+HhAw==";
         let manifest = verify_release_manifest(MANIFEST.as_bytes(), signature).unwrap();
         assert_eq!(manifest.version, "0.2.0");
+    }
+
+    #[test]
+    fn a_canary_goes_back_no_further_than_what_it_was_built_on() {
+        use Channel::{Canary, Stable};
+        let canary = "0.5.1-canary.7";
+        assert_eq!(offer(canary, Stable, "0.5.1"), Offer::Update);
+        assert_eq!(offer(canary, Stable, "0.5.0"), Offer::Update);
+        assert_eq!(offer(canary, Stable, "0.4.3"), Offer::WaitForStable);
+        assert_eq!(offer(canary, Stable, "0.5.0-rc.1"), Offer::WaitForStable);
+        // On canary, and between stable releases, only ever forward.
+        assert_eq!(offer(canary, Canary, "0.5.1-canary.8"), Offer::Update);
+        assert_eq!(offer(canary, Canary, "0.5.1-canary.6"), Offer::Current);
+        assert_eq!(offer("0.5.0", Canary, canary), Offer::Update);
+        assert_eq!(offer("0.5.1", Canary, canary), Offer::Current);
+        assert_eq!(offer("0.5.0", Stable, "0.4.3"), Offer::Current);
+    }
+
+    #[test]
+    fn channels_have_feeds_and_pages() {
+        assert_eq!(Channel::of("0.5.1-canary.7"), Channel::Canary);
+        assert_eq!(Channel::of("0.5.1-rc.1"), Channel::Stable);
+        assert_eq!("Canary".parse::<Channel>().unwrap(), Channel::Canary);
+        assert!("nightly".parse::<Channel>().is_err());
+        if std::env::var_os(MANIFEST_URL_ENV).is_none() {
+            assert!(Channel::Canary
+                .manifest_url()
+                .ends_with("/releases/download/canary/latest.json"));
+        }
+        assert!(release_page("0.5.1-canary.7").ends_with("/tag/canary-v0.5.1-canary.7"));
+        assert!(release_page("0.5.1").ends_with("/tag/v0.5.1"));
     }
 
     #[test]

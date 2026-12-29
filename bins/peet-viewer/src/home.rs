@@ -37,6 +37,8 @@ pub struct ViewerConfig {
     /// While one host window is shown, keep the viewer and that window the same size: the
     /// viewer follows the window's size 1:1, and resizing the viewer resizes the window.
     pub match_window_size: bool,
+    /// The version whose changes were read last, or the first one used.
+    pub news_read: Option<String>,
     pub favourites: Vec<Saved>,
     pub recents: Vec<Saved>,
     /// Names the user gave hosts, by target. They win over discovered and saved names.
@@ -52,6 +54,7 @@ impl Default for ViewerConfig {
             favourites: Vec::new(),
             recents: Vec::new(),
             names: BTreeMap::new(),
+            news_read: None,
         }
     }
 }

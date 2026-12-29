@@ -5,8 +5,10 @@
 //!   the caller (`git push origin master v<version>`), which starts `release.yml`.
 //! - `cargo xtask check-tag <tag>`: fail unless the tag is `v` + the workspace version.
 //! - `cargo xtask notes [<version>]`: print that version's CHANGELOG section.
+//! - `cargo xtask canary-version <number>`: give this checkout the version of a canary, for CI
+//!   to build. Not to be committed.
 //! - `cargo xtask manifest`: write `latest.json`, its signature `latest.json.sig` and
-//!   `SHA256SUMS` next to the installer in `target/dist/`. The ed25519 private key comes from
+//!   `SHA256SUMS` next to the Windows installer and the Linux download in `target/dist/`. The ed25519 private key comes from
 //!   `$UPDATE_SIGNING_KEY` (base64 PKCS#8); the signature is checked against
 //!   `packaging/update-key.pub` before anything is written, so a key that does not match what
 //!   the binaries trust fails the release instead of shipping updates nobody accepts.
@@ -25,6 +27,7 @@ use base64::Engine as _;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair as _, UnparsedPublicKey, ED25519};
 
+use crate::dist::target_dir;
 use crate::repo_root;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -87,30 +90,7 @@ pub fn release(args: &[String]) -> Result<()> {
     );
     fs::write(&changelog_path, changelog)?;
 
-    // Cargo.toml: the version line inside [workspace.package].
-    let manifest_path = root.join("Cargo.toml");
-    let manifest = fs::read_to_string(&manifest_path)?;
-    let start = manifest
-        .find("[workspace.package]")
-        .context("Cargo.toml has no [workspace.package]")?;
-    let old_line = format!("version = \"{VERSION}\"");
-    let offset = manifest[start..]
-        .find(&old_line)
-        .context("no version line in [workspace.package]")?;
-    let mut updated = manifest.clone();
-    updated.replace_range(
-        start + offset..start + offset + old_line.len(),
-        &format!("version = \"{version}\""),
-    );
-    fs::write(&manifest_path, updated)?;
-
-    // Refresh the lock file's workspace entries.
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
-        .current_dir(&root)
-        .args(["update", "--workspace", "--offline"])
-        .status()?;
-    ensure!(status.success(), "cargo update --workspace failed");
+    set_version(&root, version)?;
 
     git(&root, &["add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"])?;
     git(
@@ -131,28 +111,90 @@ pub fn release(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `cargo xtask canary-version <number>`.
+pub fn canary_version(args: &[String]) -> Result<()> {
+    let [number] = args else {
+        bail!("usage: cargo xtask canary-version <number>   (the number of the CI run)")
+    };
+    let version = canary_of(VERSION, number.parse().context("not a number")?)?;
+    set_version(&repo_root(), &version)?;
+    println!("{version}");
+    Ok(())
+}
+
+/// The version of a canary built on `released`: before the next release, after every other.
+fn canary_of(released: &str, number: u64) -> Result<String> {
+    let (major, minor, patch, _) = parse_version(released)?;
+    Ok(format!("{major}.{minor}.{}-canary.{number}", patch + 1))
+}
+
+/// Changes the version in `Cargo.toml` and, for the workspace's own packages, `Cargo.lock`.
+fn set_version(root: &Path, version: &str) -> Result<()> {
+    let old = format!("version = \"{VERSION}\"");
+    let new = format!("version = \"{version}\"");
+    let path = root.join("Cargo.toml");
+    let text = fs::read_to_string(&path)?;
+    let (before, package) = text
+        .split_once("[workspace.package]")
+        .context("Cargo.toml has no [workspace.package]")?;
+    ensure!(
+        package.contains(&old),
+        "no version line in [workspace.package]"
+    );
+    let package = package.replacen(&old, &new, 1);
+    fs::write(&path, format!("{before}[workspace.package]{package}"))?;
+
+    let path = root.join("Cargo.lock");
+    let text = fs::read_to_string(&path)?;
+    let packages: Vec<String> = text
+        .split("[[package]]")
+        .map(|package| {
+            // Packages from elsewhere say where from.
+            if package.contains("\nsource = ") {
+                package.to_string()
+            } else {
+                package.replacen(&old, &new, 1)
+            }
+        })
+        .collect();
+    fs::write(&path, packages.join("[[package]]"))?;
+    Ok(())
+}
+
 pub fn manifest(args: &[String]) -> Result<()> {
-    // --base-url points the installer URL somewhere else, for testing the updater against a
-    // local server (clients accept plain http only when PEETCONNECT_UPDATE_MANIFEST is set).
+    let channel = if VERSION.contains("-canary.") {
+        "canary"
+    } else {
+        "stable"
+    };
+    let tag = match channel {
+        "canary" => format!("canary-v{VERSION}"),
+        _ => format!("v{VERSION}"),
+    };
+    // --base-url points the packages somewhere else, for testing the updater against a local
+    // server (clients accept plain http only when PEETCONNECT_UPDATE_MANIFEST is set).
     let base = match args {
-        [] => format!("https://github.com/{REPOSITORY}/releases/download/v{VERSION}"),
+        [] => format!("https://github.com/{REPOSITORY}/releases/download/{tag}"),
         [flag, url] if flag == "--base-url" => url.trim_end_matches('/').to_string(),
         _ => bail!("usage: cargo xtask manifest [--base-url <url>]"),
     };
-    let dist = repo_root().join("target").join("dist");
-    let installer_name = format!("PeetConnect-{VERSION}-setup.exe");
-    let installer = fs::read(dist.join(&installer_name))
-        .with_context(|| format!("reading target/dist/{installer_name} (run cargo xtask dist)"))?;
-
+    let dist = target_dir(&repo_root()).join("dist");
+    let package = |name: String| -> Result<serde_json::Value> {
+        let bytes = fs::read(dist.join(&name))
+            .with_context(|| format!("reading {name} in {}", dist.display()))?;
+        Ok(serde_json::json!({
+            "url": format!("{base}/{name}"),
+            "sha256": sha256(&bytes),
+            "size": bytes.len(),
+        }))
+    };
     let manifest = serde_json::json!({
         "version": VERSION,
+        "channel": channel,
         "published": now_rfc3339(),
-        "notes": format!("https://github.com/{REPOSITORY}/releases/tag/v{VERSION}"),
-        "installer": {
-            "url": format!("{base}/{installer_name}"),
-            "sha256": hex(ring::digest::digest(&ring::digest::SHA256, &installer).as_ref()),
-            "size": installer.len(),
-        },
+        "notes": format!("https://github.com/{REPOSITORY}/releases/tag/{tag}"),
+        "installer": package(format!("PeetConnect-{VERSION}-setup.exe"))?,
+        "linux": package(format!("PeetConnect-{VERSION}-linux-x64.tar.gz"))?,
     });
     let mut text = serde_json::to_string_pretty(&manifest)?;
     text.push('\n');
@@ -165,7 +207,7 @@ pub fn manifest(args: &[String]) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("UPDATE_SIGNING_KEY is not an ed25519 PKCS#8 key: {e}"))?;
     let signature = pair.sign(text.as_bytes());
 
-    let trusted = read_public_key()?;
+    let trusted = trusted_key()?;
     UnparsedPublicKey::new(&ED25519, &trusted)
         .verify(text.as_bytes(), signature.as_ref())
         .map_err(|_| {
@@ -178,20 +220,30 @@ pub fn manifest(args: &[String]) -> Result<()> {
         format!("{}\n", BASE64.encode(signature.as_ref())),
     )?;
 
+    // Everything else that is published. Not folders, which is what they were made from.
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dist)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_file() && !name.starts_with("latest.json") && name != "SHA256SUMS"
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
     let mut sums = String::new();
-    for name in [
-        installer_name.clone(),
-        format!("PeetConnect-{VERSION}-x64.zip"),
-    ] {
-        let bytes = fs::read(dist.join(&name)).with_context(|| format!("reading {name}"))?;
-        let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
-        let _ = writeln!(sums, "{}  {name}", hex(digest.as_ref()));
+    for name in names {
+        let _ = writeln!(sums, "{}  {name}", sha256(&fs::read(dist.join(&name))?));
     }
     fs::write(dist.join("SHA256SUMS"), sums)?;
     for name in ["latest.json", "latest.json.sig", "SHA256SUMS"] {
         println!("{}", dist.join(name).display());
     }
     Ok(())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
 pub fn keygen(args: &[String]) -> Result<()> {
@@ -233,17 +285,20 @@ pub fn keygen(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn read_public_key() -> Result<Vec<u8>> {
-    let path = repo_root().join("packaging").join("update-key.pub");
-    let text = fs::read_to_string(&path)
-        .with_context(|| format!("reading {} (run cargo xtask keygen)", path.display()))?;
+/// The key that installed copies trust: `packaging/update-key.pub`, or the one that builds for
+/// testing the updater were made with.
+fn trusted_key() -> Result<Vec<u8>> {
+    let text = if let Ok(key) = std::env::var("PEETCONNECT_TEST_UPDATE_KEY") {
+        key
+    } else {
+        let path = repo_root().join("packaging").join("update-key.pub");
+        fs::read_to_string(&path)
+            .with_context(|| format!("reading {} (run cargo xtask keygen)", path.display()))?
+    };
     let key = BASE64
         .decode(text.trim())
-        .context("update-key.pub is not base64")?;
-    ensure!(
-        key.len() == 32,
-        "update-key.pub is not a 32-byte ed25519 key"
-    );
+        .context("the public key is not base64")?;
+    ensure!(key.len() == 32, "the public key is not a 32-byte one");
     Ok(key)
 }
 
@@ -347,6 +402,13 @@ mod tests {
         assert!(parse_version("0.2.0").unwrap() > parse_version("0.1.9").unwrap());
         assert!(parse_version("0.2.0").unwrap() > parse_version("0.2.0-beta.1").unwrap());
         assert!(parse_version("0.2").is_err());
+    }
+
+    #[test]
+    fn canaries_come_before_the_next_release() {
+        assert_eq!(canary_of("0.5.0", 12).unwrap(), "0.5.1-canary.12");
+        assert!(parse_version("0.5.1-canary.12").unwrap() > parse_version("0.5.0").unwrap());
+        assert!(parse_version("0.5.1-canary.12").unwrap() < parse_version("0.5.1").unwrap());
     }
 
     #[test]

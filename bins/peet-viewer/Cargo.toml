@@ -23,6 +23,7 @@ peet-core.workspace = true
 peet-input.workspace = true
 peet-proto.workspace = true
 peet-tailscale.workspace = true
+peet-update.workspace = true
 raw-window-handle = "0.6"
 serde.workspace = true
 smallvec = "1"

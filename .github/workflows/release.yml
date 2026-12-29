@@ -1,104 +1,181 @@
 name: Release
 
-# Pushing a tag v<version> (made by `cargo xtask release <version>`) builds the installer and
-# portable zip, smoke-tests the installer, signs the update manifest and creates a DRAFT
-# GitHub release. Publishing the draft is the manual gate: only then does
-# releases/latest/download/latest.json, which installed copies poll, point at it.
+# Two update channels (docs/PACKAGING.md):
+#
+#   canary  every push to master. Version <next patch>-canary.<run>, published at once as the
+#           pre-release canary-v<version>; the fixed pre-release `canary` then gets its
+#           latest.json, which is what computers on that channel read. Older builds are removed.
+#   stable  a tag v<version>, made by `cargo xtask release <version>`. A DRAFT release; publishing
+#           it by hand is the gate. Only then does releases/latest/download/latest.json, which
+#           computers on Stable read, point at it.
+#
+# Both run after all of CI, and have a Windows installer and zip, a Linux download with the source
+# of the FFmpeg in it, and one signed latest.json for both systems.
 
 on:
   push:
+    branches: [master]
     tags: ["v*"]
 
 permissions:
-  contents: write # create the release
-  id-token: write # build provenance attestation
-  attestations: write
+  contents: read
+
+concurrency:
+  # One at a time per branch or tag. GitHub drops all but the newest of those that wait.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  CHANNEL: ${{ startsWith(github.ref, 'refs/tags/') && 'stable' || 'canary' }}
+  CANARY_KEEP: 10
 
 jobs:
-  release:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    needs: ci
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-
-      - name: Check the tag matches the workspace version
-        run: cargo xtask check-tag "${{ github.ref_name }}"
-
+      - &version
+        name: Version
+        shell: bash
+        run: |
+          if [ "$CHANNEL" = canary ]; then
+            cargo xtask canary-version "$GITHUB_RUN_NUMBER"
+          else
+            cargo xtask check-tag "$GITHUB_REF_NAME"
+          fi
       - name: Install Inno Setup
         shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y --no-progress
           }
-
-      - name: Build installer and zip
-        run: cargo xtask dist
-
-      - name: Smoke-test the installer
+      - run: cargo xtask dist
+      - name: Install, update and uninstall it
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $setup = (Get-ChildItem target/dist/*-setup.exe).FullName
-          # Wait on the setup process only (Start-Process -Wait also waits for children).
-          $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/TASKS=addtopath','/LOG=install.log' -PassThru
-          $p.WaitForExit()
-          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 40; throw "setup exited with $($p.ExitCode)" }
-          $app = "$env:LOCALAPPDATA\Programs\PeetConnect"
-          foreach ($exe in 'peet','peet-host','peet-viewer') {
-            $out = & "$app\$exe.exe" --version | Out-String
-            Write-Host "$exe -> $($out.Trim())"
-            if ($out -notmatch [regex]::Escape("${{ github.ref_name }}".TrimStart('v'))) { throw "$exe reports the wrong version" }
-          }
-          if (-not (Test-Path "$app\peet-tray.exe")) { throw 'peet-tray.exe missing' }
-          $u = Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru
-          $u.WaitForExit()
-          # The uninstaller finishes from a temporary copy; give it a moment.
-          for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) { Start-Sleep -Milliseconds 500 }
-          if (Test-Path $app) { Get-ChildItem $app; throw 'uninstall left the install folder behind' }
-          Write-Host 'install, version check and uninstall OK'
+        run: ./scripts/test-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: target/dist/PeetConnect-*.*
+          if-no-files-found: error
+          retention-days: 7
 
+  linux:
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build container, with FFmpeg
+        uses: docker/build-push-action@v6
+        with:
+          context: packaging/linux
+          file: packaging/linux/Containerfile
+          load: true
+          tags: peetconnect-linux
+          cache-from: type=gha,scope=linux-download
+      - name: Build
+        run: |
+          if [ "$CHANNEL" = canary ]; then
+            version="cargo xtask canary-version $GITHUB_RUN_NUMBER"
+          else
+            version="cargo xtask check-tag $GITHUB_REF_NAME"
+          fi
+          docker run --rm -v "$PWD:/src" -w /src peetconnect-linux \
+            sh -c "$version && cargo xtask dist"
+      - run: docker run --rm -v "$PWD:/src" debian:12 /src/scripts/test-linux-download.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            target/dist/PeetConnect-*.tar.gz
+            target/dist/ffmpeg-*.tar.xz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create releases
+      id-token: write # build provenance attestation
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - *version
+      - uses: actions/download-artifact@v4
+        with:
+          path: target/dist
+          merge-multiple: true
       - name: Sign the update manifest
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: cargo xtask manifest
-
-      - name: Release notes
-        shell: pwsh
-        run: cargo xtask notes | Out-File -Encoding utf8 notes.md
-
+        run: |
+          cargo xtask manifest
+          echo "VERSION=$(jq -r .version target/dist/latest.json)" >> "$GITHUB_ENV"
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: |
-            target/dist/PeetConnect-*-setup.exe
-            target/dist/PeetConnect-*-x64.zip
+          subject-path: target/dist/PeetConnect-*.*
 
-      - name: Create draft release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Draft the release
+        if: env.CHANNEL == 'stable'
         run: |
-          $tag = "${{ github.ref_name }}"
-          $version = $tag.TrimStart('v')
-          $flags = @('--draft', '--title', "PeetConnect $version", '--notes-file', 'notes.md')
+          cargo xtask notes > notes.md
           # A pre-release (0.3.0-beta.1) is never served as releases/latest, so updaters skip it.
-          if ($version.Contains('-')) { $flags += '--prerelease' }
-          gh release create $tag @flags `
-            "target/dist/PeetConnect-$version-setup.exe" `
-            "target/dist/PeetConnect-$version-x64.zip" `
-            target/dist/latest.json `
-            target/dist/latest.json.sig `
-            target/dist/SHA256SUMS
+          case "$VERSION" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "v$VERSION" --draft --verify-tag $pre --title "PeetConnect $VERSION" \
+            --notes-file notes.md target/dist/*
+
+      - name: Publish the canary
+        if: env.CHANNEL == 'canary'
+        run: |
+          tag="canary-v$VERSION"
+          {
+            echo "Built from ${GITHUB_SHA:0:7}: $(git log -1 --format=%s)"
+            echo
+            echo "Every push to master becomes one of these. To get them all, choose the Canary"
+            echo "channel in PeetConnect's updates, or run \`peet update --channel canary\`."
+          } > notes.md
+          # What an earlier attempt of this same run left.
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "Canary $VERSION" --notes-file notes.md target/dist/*
+          # Only now that everything is there does the channel move.
+          gh release view canary >/dev/null 2>&1 ||
+            gh release create canary --prerelease --latest=false --target "$GITHUB_SHA" \
+              --title "Canary channel" \
+              --notes "Computers on the Canary channel read latest.json from here. It names the newest canary build."
+          gh release upload canary target/dist/latest.json target/dist/latest.json.sig --clobber
+          echo "The canary channel now has $VERSION." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove old canaries
+        if: env.CHANNEL == 'canary'
+        run: |
+          gh release list --limit 200 --json tagName,createdAt --jq '
+              [.[] | select(.tagName | startswith("canary-v"))] | sort_by(.createdAt) | reverse
+              | .[env.CANARY_KEEP | tonumber:] | .[].tagName' |
+            while read -r tag; do
+              gh release delete "$tag" --yes --cleanup-tag || echo "::warning::could not delete $tag"
+            done
 
   # The broker: a Linux image on GHCR, and the bare binary on the draft release.
   broker:
-    needs: release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write

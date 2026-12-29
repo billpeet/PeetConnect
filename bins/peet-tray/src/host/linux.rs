@@ -100,24 +100,8 @@ fn autostart_entry(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=PeetConnect Tray\nExec={}\nIcon=peetconnect\n\
          Terminal=false\n",
-        exec_word(exe)
+        peet_update::exec_word(exe)
     )
-}
-
-/// A path as one word of a desktop entry's `Exec`. The value goes through two rounds of
-/// unescaping, the entry's own and then the command line's.
-fn exec_word(path: &Path) -> String {
-    let mut word = String::from("\"");
-    for c in path.to_string_lossy().chars() {
-        match c {
-            '"' | '`' | '$' => word.extend(["\\\\", c.encode_utf8(&mut [0; 4])]),
-            '\\' => word.push_str("\\\\\\\\"),
-            '%' => word.push_str("%%"),
-            c => word.push(c),
-        }
-    }
-    word.push('"');
-    word
 }
 
 #[cfg(test)]
@@ -132,6 +116,5 @@ mod tests {
             installed("/opt/peet-tray (deleted)".into()),
             Path::new("/opt/peet-tray")
         );
-        assert_eq!(exec_word(Path::new("/a$b")), r#""/a\\$b""#);
     }
 }

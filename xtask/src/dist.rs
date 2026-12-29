@@ -1,7 +1,7 @@
-//! `cargo xtask dist`: build the release binaries and package them for Windows. (For Linux see
+//! `cargo xtask dist`: build the release binaries and package them for this system. (Linux is in
 //! `linux.rs`.)
 //!
-//! Output in `target/dist/`:
+//! Output in `target/dist/`, on Windows:
 //! - `stage/`: the files that ship (the four binaries and `LICENSE.txt`)
 //! - `PeetConnect-<version>-x64.zip`: the staged files, for a portable copy
 //! - `PeetConnect-<version>-setup.exe`: the Inno Setup installer (`packaging/peetconnect.iss`)
@@ -39,13 +39,17 @@ pub fn dist(args: &[String]) -> Result<()> {
         build_release(&root)?;
     }
 
-    let dist = root.join("target").join("dist");
+    let target = target_dir(&root);
+    let dist = target.join("dist");
+    if cfg!(target_os = "linux") {
+        return crate::linux::dist(&root, &target.join("release"), &dist);
+    }
     let stage = dist.join("stage");
     if stage.exists() {
         fs::remove_dir_all(&stage).with_context(|| format!("clearing {}", stage.display()))?;
     }
     fs::create_dir_all(&stage)?;
-    let release = root.join("target").join("release");
+    let release = target.join("release");
     for bin in BINARIES {
         let name = format!("{bin}.exe");
         copy(&release.join(&name), &stage.join(&name))?;
@@ -90,6 +94,14 @@ pub fn dist(args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Where cargo builds: `target`, or `$CARGO_TARGET_DIR`.
+pub fn target_dir(root: &Path) -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => root.join(dir),
+        None => root.join("target"),
+    }
 }
 
 /// Builds the binaries that ship.

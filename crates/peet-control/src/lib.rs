@@ -377,6 +377,27 @@ where
     }
 }
 
+/// The running host's status, for code that is not async. `None` when no host answers within a
+/// few seconds.
+pub fn blocking_status() -> Option<HostStatus> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(async {
+            let first = async {
+                let mut reader = tokio::io::BufReader::new(connect().await.ok()?);
+                match read_message(&mut reader).await.ok()?? {
+                    HostMessage::Status(status) => Some(status),
+                    HostMessage::Notice(_) => None,
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), first)
+                .await
+                .ok()?
+        })
+}
+
 #[cfg(windows)]
 pub use pipe::{connect, ClientStream, ControlListener, ServerStream};
 #[cfg(unix)]

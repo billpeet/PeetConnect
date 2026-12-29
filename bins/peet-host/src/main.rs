@@ -169,6 +169,7 @@ fn main() -> anyhow::Result<()> {
             !cli.service && !cli.session_worker,
             "--service and --session-worker are for Windows; see --install"
         );
+        let _updates = update::spawn(config.auto_update);
         linux::end(host::run(config, config_path, machine))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -381,6 +382,8 @@ mod session;
 mod stream;
 #[cfg(any(windows, target_os = "linux"))]
 mod turns;
+#[cfg(any(windows, target_os = "linux"))]
+mod update;
 
 #[cfg(windows)]
 mod clipboard;
@@ -394,8 +397,6 @@ mod display;
 mod machine;
 #[cfg(windows)]
 mod service;
-#[cfg(windows)]
-mod update;
 #[cfg(windows)]
 mod window;
 

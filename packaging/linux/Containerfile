@@ -1,0 +1,9 @@
+# Where the Linux download is built: Debian 12, so that it runs on glibc 2.36 and later.
+FROM docker.io/library/rust:1-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    nasm patchelf xz-utils libclang-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgles-dev \
+    libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+    libva-dev libdrm-dev && rm -rf /var/lib/apt/lists/*
+COPY build-ffmpeg.sh /
+RUN /build-ffmpeg.sh /opt/ffmpeg
+ENV PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig

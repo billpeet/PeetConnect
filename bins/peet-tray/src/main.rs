@@ -25,11 +25,16 @@ mod link;
 mod linux;
 #[cfg(any(windows, target_os = "linux"))]
 mod text;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod update;
 
 #[cfg(any(windows, target_os = "linux"))]
 fn main() -> anyhow::Result<()> {
+    if std::env::args().skip(1).any(|a| a == "--version") {
+        // Without a console on Windows, but an update on Linux asks before it installs this.
+        println!("peet-tray {}", peet_update::VERSION);
+        return Ok(());
+    }
     let start_host = !std::env::args().skip(1).any(|a| a == "--no-host");
     #[cfg(windows)]
     return app::run(start_host);

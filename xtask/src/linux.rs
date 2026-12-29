@@ -1,5 +1,8 @@
 //! `cargo xtask install-linux` and `uninstall-linux`: put PeetConnect where a Linux desktop
-//! finds it.
+//! finds it. And the part of `cargo xtask dist` that makes the download for Linux.
+//!
+//! The download updates itself (see `crates/peet-update`); what `install-linux` installs does
+//! not.
 //!
 //! Installs the four binaries, their desktop entries and the icon under a prefix, by default
 //! `~/.local`, which needs no root. The entries matter for more than the menu: earlier
@@ -15,7 +18,7 @@ use std::process::Command;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::dist::{build_release, BINARIES};
+use crate::dist::{build_release, target_dir, BINARIES};
 use crate::{load_svg, render, repo_root, SMALL_MAX};
 
 const ENTRIES: [&str; 3] = [
@@ -97,7 +100,7 @@ pub fn install(args: &[String]) -> Result<()> {
     }
 
     for name in BINARIES {
-        let from = root.join("target/release").join(name);
+        let from = target_dir(&root).join("release").join(name);
         ensure!(from.exists(), "{} is not built", from.display());
         let to = options.target("bin").join(name);
         // A running program cannot be written to, but its file can be replaced.
@@ -106,21 +109,7 @@ pub fn install(args: &[String]) -> Result<()> {
         fs::set_permissions(&new, fs::metadata(&from)?.permissions())?;
         fs::rename(&new, &to).with_context(|| format!("writing {}", to.display()))?;
     }
-    for entry in ENTRIES {
-        let text = fs::read_to_string(root.join("packaging/linux").join(entry))
-            .with_context(|| format!("reading {entry}"))?;
-        let to = options.target("share/applications").join(entry);
-        write(&to, text.replace("@BIN@", bin).as_bytes())?;
-    }
-    let full = load_svg(&root.join("assets/icon.svg"))?;
-    let small = load_svg(&root.join("assets/icon-small.svg"))?;
-    for size in ICON_SIZES {
-        let art = if size <= SMALL_MAX { &small } else { &full };
-        let image = ico::IconImage::from_rgba_data(size, size, render(art, size)?);
-        let mut png = Vec::new();
-        image.write_png(&mut png).context("encoding the icon")?;
-        write(&options.target(icon(size)), &png)?;
-    }
+    write_share(&root, bin, |path| options.target(path))?;
     if options.destdir.is_some() {
         return Ok(());
     }
@@ -134,6 +123,118 @@ pub fn install(args: &[String]) -> Result<()> {
          {bin}/peet-host --install --allow-user <your Tailscale login>\n\
          and start PeetConnect Tray from the menu."
     );
+    Ok(())
+}
+
+/// Writes the menu entries, for programs in `bin`, and the icons.
+fn write_share(root: &Path, bin: &str, target: impl Fn(PathBuf) -> PathBuf) -> Result<()> {
+    for entry in ENTRIES {
+        let text = fs::read_to_string(root.join("packaging/linux").join(entry))
+            .with_context(|| format!("reading {entry}"))?;
+        let to = target(Path::new("share/applications").join(entry));
+        write(&to, text.replace("@BIN@", bin).as_bytes())?;
+    }
+    let full = load_svg(&root.join("assets/icon.svg"))?;
+    let small = load_svg(&root.join("assets/icon-small.svg"))?;
+    for size in ICON_SIZES {
+        let art = if size <= SMALL_MAX { &small } else { &full };
+        let image = ico::IconImage::from_rgba_data(size, size, render(art, size)?);
+        let mut png = Vec::new();
+        image.write_png(&mut png).context("encoding the icon")?;
+        write(&target(icon(size).into()), &png)?;
+    }
+    Ok(())
+}
+
+/// Packs what is in `release` with the FFmpeg it was built against into
+/// `PeetConnect-<version>-linux-x64.tar.gz`, and puts FFmpeg's source, which has to be
+/// published with it, beside that.
+///
+/// FFmpeg has to come from `packaging/linux/build-ffmpeg.sh`: a distribution's own may be under
+/// the GPL and needs libraries that other distributions do not have.
+pub fn dist(root: &Path, release: &Path, dist: &Path) -> Result<()> {
+    let output = Command::new("pkg-config")
+        .args(["--variable=prefix", "libavcodec"])
+        .output()
+        .context("running pkg-config")?;
+    let ffmpeg = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+    let licence = ffmpeg.join("COPYING.LGPLv2.1");
+    ensure!(
+        output.status.success() && licence.exists(),
+        "build in the container of packaging/linux/Containerfile, or against an FFmpeg from \
+         packaging/linux/build-ffmpeg.sh; this one is in {}",
+        ffmpeg.display()
+    );
+
+    let version = env!("CARGO_PKG_VERSION");
+    let name = format!("PeetConnect-{version}-linux-x64");
+    let stage = dist.join(&name);
+    if stage.exists() {
+        fs::remove_dir_all(&stage).with_context(|| format!("clearing {}", stage.display()))?;
+    }
+    for binary in BINARIES {
+        let to = stage.join("bin").join(binary);
+        copy(&release.join(binary), &to)?;
+        run(Command::new("patchelf")
+            .args(["--set-rpath", "$ORIGIN/../lib"])
+            .arg(&to))?;
+    }
+    // Each library under the name programs ask for (libavcodec.so.62).
+    for entry in fs::read_dir(ffmpeg.join("lib"))? {
+        let path = entry?.path();
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let asked_for = file
+            .split_once(".so.")
+            .is_some_and(|(_, major)| !major.contains('.'));
+        if asked_for {
+            copy(&path, &stage.join("lib").join(&*file))?;
+        }
+    }
+    write_share(root, "@BIN@", |path| stage.join(path))?;
+    write(&stage.join("VERSION"), format!("{version}\n").as_bytes())?;
+    copy(&root.join("LICENSE"), &stage.join("LICENSE.txt"))?;
+    copy(&licence, &stage.join("lib/COPYING.LGPLv2.1"))?;
+    copy(
+        &root.join("packaging/linux/README.txt"),
+        &stage.join("README.txt"),
+    )?;
+    copy(
+        &root.join("packaging/linux/install.sh"),
+        &stage.join("install.sh"),
+    )?;
+
+    let package = dist.join(format!("{name}.tar.gz"));
+    run(Command::new("tar")
+        .args(["--owner=0", "--group=0", "--mode=u=rwX,go=rX", "-czf"])
+        .arg(&package)
+        .arg("-C")
+        .arg(dist)
+        .arg(&name))?;
+    println!("{}", package.display());
+    for entry in fs::read_dir(ffmpeg.join("source"))? {
+        let path = entry?.path();
+        let to = dist.join(path.file_name().unwrap_or_default());
+        copy(&path, &to)?;
+        println!("{}", to.display());
+    }
+    Ok(())
+}
+
+fn copy(from: &Path, to: &Path) -> Result<()> {
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    fs::copy(from, to)
+        .map(drop)
+        .with_context(|| format!("copying {}", from.display()))
+}
+
+fn run(command: &mut Command) -> Result<()> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let status = command
+        .status()
+        .with_context(|| format!("running {name}"))?;
+    ensure!(status.success(), "{name} failed: {status}");
     Ok(())
 }
 

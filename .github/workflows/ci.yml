@@ -1,9 +1,12 @@
 name: CI
 
+# Pushes to master and release tags run this through release.yml, which publishes what passed.
 on:
-  push:
-    branches: [main, master]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,11 +35,36 @@ jobs:
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
       - run: cargo build --workspace --release
-      # Stage and zip what would ship, so packaging breakage shows before a release.
+      # Package what would ship, and update it, so that breakage shows before a release.
       - if: runner.os == 'Windows'
-        run: cargo xtask dist --no-build --no-installer
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          cargo xtask dist --no-build
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ./scripts/test-installer.ps1
       - if: runner.os == 'Linux'
         run: cargo xtask install-linux --no-build --prefix /usr --destdir target/package
+
+  # The download brings its own FFmpeg and has to run on Debian 12, so it is built there.
+  linux-download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build container, with FFmpeg
+        uses: docker/build-push-action@v6
+        with:
+          context: packaging/linux
+          file: packaging/linux/Containerfile
+          load: true
+          tags: peetconnect-linux
+          cache-from: type=gha,scope=linux-download
+          cache-to: type=gha,scope=linux-download,mode=max
+      - run: docker run --rm -v "$PWD:/src" -w /src peetconnect-linux cargo xtask dist
+      - run: docker run --rm -v "$PWD:/src" debian:12 /src/scripts/test-linux-download.sh
 
   # The broker ships as a Linux image; make sure it still builds.
   broker-image:

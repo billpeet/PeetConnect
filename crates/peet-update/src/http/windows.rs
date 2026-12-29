@@ -151,20 +151,6 @@ pub fn fetch(url: &str, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()>
     }
 }
 
-/// Fetches a small document whole, failing if it is larger than `limit` bytes.
-pub fn get(url: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    fetch(url, |chunk| {
-        anyhow::ensure!(
-            body.len() + chunk.len() <= limit,
-            "{url} is larger than {limit} bytes"
-        );
-        body.extend_from_slice(chunk);
-        Ok(())
-    })?;
-    Ok(body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
