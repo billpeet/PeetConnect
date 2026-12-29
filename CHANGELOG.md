@@ -26,7 +26,6 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 - Disconnecting a session at the host also stops the text it was still typing.
 - A click lands where it was sent, even if somebody moves the mouse while it waits for typing to
   finish.
-- A minimised window of a program that hangs no longer holds up a request to bring it to the front.
 - Streams captured with Windows.Graphics.Capture, such as single windows, drop fewer pictures
   at 60 fps.
 - A `peet` command ends its session as it exits. The host often kept it open for another eight
