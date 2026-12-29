@@ -63,6 +63,7 @@ impl AssetSource for Assets {
             "arrow-right",
             "check",
             "chevron-down",
+            "download",
             "ellipsis",
             "laptop",
             "layout-grid",

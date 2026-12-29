@@ -1,7 +1,7 @@
 # PeetConnect — Packaging, Releases and Updates
 
-Plan for Milestone 7. GitHub Actions builds every release, one Windows installer carries every
-binary, and installed copies update themselves.
+GitHub Actions builds every release: one Windows installer and one Linux download, each with
+every program. Installed copies update themselves, on one of two channels.
 
 ## Decisions (2026-11-13)
 
@@ -10,6 +10,9 @@ binary, and installed copies update themselves.
 | Install scope | **Hybrid.** One installer. By default it installs per-user with no admin, and includes everything except the service. Run as administrator, it installs per-machine into Program Files and can also install the unattended-access service. |
 | Installer | **Inno Setup 6**, plus our own updater. Updates are full downloads; there are no delta packages. |
 | Applying updates | **Automatic when idle**: download in the background, install silently once nothing is in use, then notify. The tray has a toggle to switch to notify-only. |
+| Channels (2026-12-29) | **Stable and Canary.** Stable is what somebody published; Canary is every push to master, published by itself. New installs are on Stable. |
+| Linux (2026-12-29) | **A download that installs into `~/.local`** without root, brings its own FFmpeg and updates itself. Packages stay the package manager's. |
+| A bad update (2026-12-29) | **The version before comes back** by itself when the new host does not start. |
 | Signing | **Unsigned for now, and apply to SignPath Foundation.** Updates are always verified against our own ed25519 signature, whether or not Authenticode signing is in place. |
 
 Velopack was considered. It has a Rust crate, delta updates and a GitHub Releases feed. It was
@@ -38,7 +41,7 @@ or PATH) and links to the download page if it is missing.
 | Program files | `%LOCALAPPDATA%\Programs\PeetConnect` | `%ProgramFiles%\PeetConnect` |
 | Host config | `%APPDATA%\PeetConnect\host.toml` (unchanged) | `%ProgramData%\PeetConnect\host.toml` for the service; console hosts keep the per-user file |
 | Logs | `%LOCALAPPDATA%\PeetConnect\*.log` (unchanged) | `%ProgramData%\PeetConnect\logs` for the service |
-| Update staging | `%LOCALAPPDATA%\PeetConnect\updates` | `%ProgramData%\PeetConnect\updates` |
+| Updater's files | `%LOCALAPPDATA%\PeetConnect\update*.json`, `updates\` | `%ProgramData%\PeetConnect\update*.json`, `updates\` |
 | Uninstall entry | HKCU | HKLM |
 | CLI on PATH | user PATH | system PATH |
 
@@ -74,8 +77,7 @@ could swap the installer between verification and launch, and the service would 
 - **Running processes:** the installer posts `WM_CLOSE` to the tray (which stops the console host
   it started) and stops the service before copying files; Restart Manager
   (`CloseApplications=force`) closes anything else, such as an open viewer. Afterwards it
-  starts the service again and relaunches the tray if it had been running, passing
-  `--updated <old version>` after an update.
+  starts the service again and relaunches the tray if it had been running, if an update closed it.
 - **Uninstall:** stops the tray and host, removes the service, the PATH entry and the Run key.
   Configuration and logs stay unless the user ticks "Remove my settings".
 - **Silent switches for the updater:** `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER|/ALLUSERS /UPDATE`.
@@ -89,99 +91,147 @@ could swap the installer between verification and launch, and the service would 
 
 ## Updates
 
+### Channels
+
+| | Stable | Canary |
+| --- | --- | --- |
+| What | releases published by hand | every push to master, once CI passes |
+| Version | `0.6.0` | `0.6.1-canary.<CI run>`: before the next release, after every other version |
+| Release on GitHub | `v0.6.0`, a draft until published | `canary-v0.6.1-canary.12`, a pre-release; the newest 10 are kept |
+| Manifest | `releases/latest/download/latest.json` | `releases/download/canary/latest.json`, on a fixed pre-release that CI points at the newest build |
+
+The channel is chosen per computer: in the tray's menu, in the viewer's updates, or with
+`peet update --channel canary`. Until someone chooses, a computer is on the channel of the version
+it has. Versions only go up, except that a canary set back to Stable may go down to the release it
+was built on (`0.6.1-canary.12` to `0.6.0`). If that is not published yet, it waits for the next.
+
+Host and viewer have to speak the same protocol version. When a canary changes it, computers on
+Stable cannot connect to computers on Canary until the release.
+
 ### Release manifest
 
-Every release carries `latest.json` and `latest.json.sig`:
+Every release has `latest.json` and `latest.json.sig`:
 
 ```json
 {
-  "version": "0.2.0",
-  "published": "2026-11-20T03:00:00Z",
-  "notes": "https://github.com/billpeet/peetconnect/releases/tag/v0.2.0",
-  "installer": {
-    "url": "https://github.com/billpeet/peetconnect/releases/download/v0.2.0/PeetConnect-0.2.0-setup.exe",
-    "sha256": "…",
-    "size": 10485760
-  }
+  "version": "0.6.0",
+  "channel": "stable",
+  "published": "2027-01-20T03:00:00Z",
+  "notes": "https://github.com/billpeet/PeetConnect/releases/tag/v0.6.0",
+  "installer": { "url": "…/PeetConnect-0.6.0-setup.exe", "sha256": "…", "size": 10485760 },
+  "linux": { "url": "…/PeetConnect-0.6.0-linux-x64.tar.gz", "sha256": "…", "size": 41943040 }
 }
 ```
 
-- Clients fetch `https://github.com/billpeet/peetconnect/releases/latest/download/latest.json`.
-  That URL serves the newest published, non-prerelease release, so drafts stay invisible until
-  you press Publish.
+- `installer` is the Windows installer. Versions up to 0.5.0 read only that, so they can update
+  to anything newer.
 - `latest.json.sig` is an ed25519 signature over the exact bytes of `latest.json`. The public key
-  is compiled into the binaries. Verification uses `ring::signature::ED25519`, which is already in
-  the dependency tree through rustls. The private key lives in the Actions secret
+  (`packaging/update-key.pub`) is compiled into the programs. The private key is the Actions secret
   `UPDATE_SIGNING_KEY`, with an offline backup.
-- Clients accept a manifest only if its signature verifies and its version is newer than their
-  own, which stops anyone replaying an older signed manifest. The downloaded installer must then
-  match `sha256` and `size`. Authenticode is checked in addition once releases are signed.
+- A manifest counts only if its signature verifies, it is for the channel that was asked, and
+  its version is newer. The package must then match `sha256` and `size`.
 
-### Who checks and installs
+### Who does it
 
-|  | Per-user install | Per-machine install |
+Any program that may be the only one running on a computer can be the updater: the tray and the
+viewer, and on Linux the host. The one that holds a lock file is. In a copy for everyone on a
+Windows computer it is the service. The updater:
+
+- checks two minutes after it starts and then every six hours or so. On a metered connection it
+  only says that there is something;
+- downloads, verifies, and keeps the download across restarts;
+- installs once nothing is in use, unless "Install updates automatically" is off. Then "Install
+  now" in the tray or the viewer does it.
+
+The other programs read its report and leave requests for it in files, so they show the same
+wherever it runs (`crates/peet-update/src/store.rs` lists the files).
+
+In a copy for everyone those files are writable only for administrators, so changing a setting or
+"Install now" shows a UAC prompt; the service then does the work. Until someone chooses in PeetConnect,
+automatic installs follow `[update] automatic` in the service's host.toml. Without the service
+nothing updates by itself, but "Install now" and an administrator's `peet update` work. The download and
+everything else that gets run is in `updates` in the program's own folder, not in `%ProgramData%`,
+where any user could have made the folder first.
+
+`peet update` checks and installs at once, whatever is in use. `--check` only reports, and
+`--channel` and `--automatic on|off` change the settings.
+
+"In use" means that a viewer is connected to the host. On Windows it also means that a
+`peet-viewer.exe` or `peet.exe` of ours runs, because the installer has to close those; a `peet mcp`
+started by an agent counts. The updater looks again every 10 minutes, and after three days the
+tray says what is in the way. A viewer that was the only thing in the way installs the update as
+it closes.
+
+### Installing, and going back
+
+`crates/peet-update/src/apply.rs` runs as `peet update --apply`, outside the programs it replaces.
+
+| | Windows | Linux |
 | --- | --- | --- |
-| Checks | the tray, 2 minutes after start and then every 6 h with jitter | the service, on the same schedule |
-| Installs | the tray launches the installer detached with `/CURRENTUSER`, then exits | the service launches the installer as SYSTEM, detached and outside the service's job, with `/ALLUSERS` |
-| Shows | tray menu "Update available / Installing…", balloon "Updated to 0.2.0" | the tray shows the service's update state from `%ProgramData%\PeetConnect\update.json`, and quits when it says `installing`; the restarted service starts it again |
+| Before | copies the four programs to `updates\previous` | unpacks the download beside the version in use and runs each program with `--version` |
+| Installs | runs the installer, which closes and restarts tray, host and service | swaps the two folders, restarts the host's service; a running tray sees that and starts over |
+| Goes back | stops everything, copies the programs back, starts them again | swaps the folders back, restarts the service and tray |
 
-`peet update` (CLI) checks and installs on demand, and `peet update --check` only reports.
+It goes back when a program does not start or report the new version, or when a host that ran
+before is not there with the new version within 90 seconds, or not still there ten seconds later.
+A version that did not work is not tried again by itself on that computer; the next one is. If
+installing itself fails (a full disk, say), it is tried again after six hours, three times in all.
 
-### "Idle" means
+From before the first change until the outcome is known there is an `unfinished.json`. If the power
+goes in between, the next tray, viewer or host to start has the update finished: checked, or undone.
+If none of them starts any more, install the download or run the installer again.
 
-- the host has no sessions, and
-- no `peet-viewer.exe` or `peet.exe` runs from the install folder. A long-lived `peet mcp`
-  started by an agent counts, because Windows will not let the installer replace a running exe.
+The log is `apply.log` in the `updates` folder.
 
-The check repeats every 10 minutes until the machine is idle. After 3 days of waiting the tray
-shows a notification naming what blocks the update, usually an agent's MCP server, and offers
-"Install now", which closes those processes.
+What it cannot see: a host that runs but does not stream. That needs someone to connect.
 
-With notify-only switched on, the update is downloaded and verified, then waits for the user to
-click "Install now" in the tray. For a per-machine install that is `[update] automatic = false` in host.toml, and "Install now" runs the installer with an administrator prompt.
+## Linux download
 
-### Failure handling
+`cargo xtask dist` in the container of `packaging/linux/Containerfile` makes
+`PeetConnect-<version>-linux-x64.tar.gz`. It is built on Debian 12, for glibc 2.36 and later.
+`install.sh` in it runs `peet setup`:
 
-- A download or verification failure is logged and retried at the next check, with no
-  notification unless it keeps failing for a day.
-- Inno Setup has no rollback after a completed install. The previous installer stays in the
-  staging folder until the new version has run for a day, so a bad update can be undone by
-  running it again. A "Reinstall previous version" tray item can be added if this ever matters.
+```
+~/.local/opt/peetconnect/app/        the version in use: bin, lib, share, VERSION
+~/.local/opt/peetconnect/previous/   the one before it
+~/.local/bin/peet…                   links into app/bin
+~/.local/share/applications, icons   menu entries, with the paths in app/bin
+```
 
-### Code
+The paths of the programs never change, because earlier Plasma 6 releases match a program to its
+menu entry by path before they let it capture the screen. `peet setup --remove` removes it all.
+Programs of the same name that were in `~/.local/bin` before are kept as `peet.old1` and so on, and an
+update leaves alone what somebody put there since.
 
-A new `crates/peet-update` crate handles the manifest fetch, signature and version check,
-download into staging, hash check and the idle policy. It also launches the installer. The tray,
-the service worker loop (`peet-host`) and the CLI call into it. For HTTPS it uses `ureq` with
-rustls/ring, or WinHTTP through `windows` if that keeps binaries smaller. Decided: WinHTTP (system
-TLS, certificates and proxy, nothing added to the binaries), with `ring` for the signature and hash.
+FFmpeg is in `lib/`, because its major version differs between distributions. It is built by
+`packaging/linux/build-ffmpeg.sh` under the LGPL with only what PeetConnect uses, and its source is
+attached to every release. It has no software encoder: x264 is GPL, and openh264 built from source
+has no patent licence (see below). So sharing a computer from the download takes a graphics card
+that encodes H.264. A build against a distribution's FFmpeg also uses that one's x264.
 
 ## Versioning and releases
 
-- One version for the whole workspace (`[workspace.package] version`), already embedded in every
-  exe's VERSIONINFO by `peet-winres`. Every binary gets `--version`, and `HostStatus` carries the
-  host's version.
-- `cargo xtask release 0.2.0` bumps the version and moves CHANGELOG "Unreleased" under 0.2.0. It
-  then commits and creates tag `v0.2.0`. Pushing is left to you.
+- One version for the whole workspace (`[workspace.package] version`), embedded in every program
+  (`--version`) and in `HostStatus`.
+- **Canary:** push to master. `release.yml` gives the checkout its version
+  (`cargo xtask canary-version`), which is never committed.
+- **Stable:** `cargo xtask release 0.6.0` changes the version, moves the CHANGELOG's "Unreleased"
+  under it, commits, and makes the tag `v0.6.0`. Pushing is left to you. CI makes a draft
+  release; look at it and publish it. That is the moment updates go out.
+- Write CHANGELOG lines under "Unreleased" as you go. The viewer shows them after an update
+  ("What's new"); on Canary that includes "Unreleased".
 
-### `.github/workflows/release.yml` (trigger: push of a tag `v*`)
+`.github/workflows/release.yml` runs all of `ci.yml` first. Then it builds and tests the installer
+and zip on Windows and the download on Linux, signs one manifest, attests the builds'
+provenance, and publishes. For a stable tag it also builds the broker's image.
 
-1. Check that the tag matches the workspace version.
-2. Run `cargo build --workspace --release --locked` on `windows-latest`.
-3. Sign the exes through SignPath, once that is approved. Until then this step is skipped.
-4. `cargo xtask dist` stages the files and runs `iscc`, producing
-   `PeetConnect-<v>-setup.exe` and a portable `PeetConnect-<v>-x64.zip`. Inno Setup is installed
-   with choco if the runner image lacks it.
-5. Sign the installer, again once SignPath is approved.
-6. Smoke test: silent per-user install on the runner, `peet --version`, check that
-   `peet-host --console` binds, silent uninstall.
-7. Write `latest.json` and sign it with `UPDATE_SIGNING_KEY`, and write `SHA256SUMS`.
-8. `actions/attest-build-provenance` on the installer and zip.
-9. Create a **draft** GitHub release with the notes from CHANGELOG. Publishing it is the manual
-   gate, and it is the moment updates go out.
+`scripts/test-installer.ps1` (install, update, a bad update, half an update, uninstall) and
+`scripts/test-linux-download.sh` (install on a bare Debian, run, remove) run on every pull request.
 
-The existing `ci.yml` stays as it is. It also runs `cargo xtask dist --no-installer` so that
-packaging breakage shows up before a release.
+To try the updater against a local server, build with the public key of a key pair of your own in
+`PEETCONNECT_TEST_UPDATE_KEY`, make a manifest with `cargo xtask manifest --base-url <url>` and the
+private key in `UPDATE_SIGNING_KEY`, and run with `PEETCONNECT_UPDATE_MANIFEST=<url>/latest.json`.
+A `{channel}` in it becomes the channel's name.
 
 ## Code signing
 
@@ -195,22 +245,7 @@ release needs a manual approval in their dashboard, which fits the draft-release
 certificate's publisher reads "SignPath Foundation", not your name. If they decline, the fallback
 is an OV certificate with cloud signing (SSL.com eSigner or Certum), roughly A$300–600 a year.
 
-## Work items
-
-1. **Versions:** `--version` on every binary, the version in `HostStatus`, and the version in the
-   tray menu header.
-2. **Service config:** the service reads `%ProgramData%\PeetConnect\host.toml` instead of
-   allow flags baked into its command line. `service install` creates the folder with the ACL
-   above. The tray's "Open configuration" opens an elevated editor when the host is the service.
-3. **Installer:** `packaging/peetconnect.iss` and `cargo xtask dist`, verified by hand for both
-   scopes, upgrades from the previous version, and uninstall.
-4. **Release workflow:** `release.yml`, `cargo xtask release`, the CHANGELOG, the
-   `UPDATE_SIGNING_KEY` secret, and a first `v0.2.0` release.
-5. **Updater:** `peet-update`, plus integration in the tray, the service and `peet update`.
-   Tested by releasing a `v0.2.1` and watching both install types pick it up.
-6. **Signing:** apply to SignPath once the release pipeline exists, then add the two signing steps.
-
-## Linux
+## Linux from source, and packages
 
 `cargo xtask install-linux` (`xtask/src/linux.rs`) installs the four programs, three desktop
 entries and the icons under `~/.local`, or under `--prefix`; `--destdir` stages them for a
@@ -223,8 +258,8 @@ package. `packaging/linux/PKGBUILD` is such a package for Arch, built from the c
   untested on a Plasma that does.
 - The host's service is the user's own (`~/.config/systemd/user/peetconnect-host.service`),
   written by `peet-host --install`. A system service would have no desktop to share.
-- No release binaries and no self-update: a binary is tied to one FFmpeg major version, which
-  differs between distributions. `peet update` says how to update instead.
+- These copies do not update themselves; the package manager or another `install-linux` does. For
+  one that does, see "Linux download".
 
 ## Risks and open questions
 
@@ -234,8 +269,9 @@ package. `packaging/linux/PKGBUILD` is such a package for Arch, built from the c
   off-by-default `peet-codec` feature `openh264`, which only `peet-bench` enables. The host never
   used it (it creates Media Foundation encoders directly), so earlier builds did not contain it
   either. Windows N editions need the Media Feature Pack, as the host's error says. On
-  Linux everything goes through the distribution's own FFmpeg, linked dynamically and never
-  bundled.
+  Linux a build from source uses the distribution's own FFmpeg. The download brings an LGPL FFmpeg
+  that encodes only through the graphics card's driver and has no software H.264 encoder; it does
+  have FFmpeg's own H.264 decoder, for viewers without hardware decoding.
 - **Antivirus:** remote-access tools are often flagged as potentially unwanted ("RemoteAdmin"),
   and unsigned ones more so. Submit each release to Microsoft's false-positive portal until
   signing is in place.
@@ -243,5 +279,5 @@ package. `packaging/linux/PKGBUILD` is such a package for Arch, built from the c
   that turns out to block updates for days in practice, the alternative is to have `peet mcp`
   exit cleanly when it sees a newer installed version, but most MCP clients do not restart
   servers on their own.
-- **Per-user installs only update while the tray runs.** Machines that never start the tray only
-  update through `peet update`. Acceptable, since the tray is the default.
+- **Something of ours has to run.** A computer where neither tray, viewer nor (on Linux) host
+  ever runs only updates through `peet update`.

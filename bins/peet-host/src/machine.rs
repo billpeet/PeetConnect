@@ -7,6 +7,8 @@
 //!   hold the PIN.
 //! - `host.key`: the host's device key. SYSTEM and Administrators only. `host.pub`, its public
 //!   half, keeps the folder's rules so users can read it.
+//! - `update.lock`, `apply.lock`: SYSTEM and Administrators only. Whoever can read a file can lock
+//!   it, and so keep updates away.
 //! - `logs\service.log`, `logs\host.log`: the service and the worker. Users may read them.
 //!
 //! Any user may create folders under `%ProgramData%`, so the folder could already exist, owned
@@ -88,6 +90,15 @@ pub fn secure() -> Result<()> {
     if result != ERROR_SUCCESS {
         return Err(windows::core::Error::from(result.to_hresult()))
             .with_context(|| format!("securing {} (needs an elevated prompt)", dir.display()));
+    }
+    for name in ["update.lock", "apply.lock"] {
+        let lock = dir.join(name);
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock)
+            .with_context(|| format!("creating {}", lock.display()))?;
+        secure_config(&lock)?;
     }
     for secret in [config_path(), key_path(), paired_path()] {
         if secret.exists() {

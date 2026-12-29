@@ -82,7 +82,11 @@ impl FfmpegEncoder {
                 }
             }
         }
-        Err(CodecError::Unavailable(reasons.join("; ")))
+        Err(CodecError::Unavailable(format!(
+            "this computer needs a graphics card that encodes H.264 (NVIDIA, or AMD or Intel \
+             through VA-API), or an FFmpeg that has libx264 ({})",
+            reasons.join("; ")
+        )))
     }
 
     /// One particular FFmpeg encoder, on a render node for VA-API.

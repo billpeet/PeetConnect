@@ -287,7 +287,8 @@ needs an administrator to verify unattended use (neither test machine's user is 
 **M7 — Packaging, releases and updates.** (in progress) One Inno Setup installer for all binaries,
 per-user by default and per-machine with the service when run as administrator; tag-triggered
 release builds on GitHub Actions; a signed update manifest on GitHub Releases, applied
-automatically when idle. Plan: [PACKAGING.md](PACKAGING.md).
+automatically when idle. How it works now: [PACKAGING.md](PACKAGING.md). Channels, going back and the
+Linux download came later (see M11).
 
 *Work items 1–2 (2026-11-13)* — Versions: every binary already had `--version` except the tray,
 which has no console, so its menu header shows its version instead (and the host's when they
@@ -1446,6 +1447,19 @@ unit tests cover it, because the one test PC was in use.
 
 **Later.** Audio, multi-viewer, HEVC/AV1, Android viewer, DMA-BUF capture on Linux, other Wayland
 desktops through the portal.
+
+### M11: Channels, going back, and updates on Linux (2026-12-29)
+
+[PACKAGING.md](PACKAGING.md#updates) describes it. What led there:
+
+- **One updater for every program.** The tray and the service each had a copy of the schedule. Now
+  whichever program holds a lock is the updater, and files carry its state and what people ask of
+  it. That lets a computer with only a viewer, or on Linux only a host, update too.
+- **Something else installs.** Seeing whether the new version works, and undoing it, takes a
+  program that is not being replaced. `peet update --apply` is that on both systems.
+- **Folders are swapped on Linux**, not a link to the current version changed, because the paths of
+  the programs have to stay the same for KWin's sake.
+- **A build of FFmpeg comes along** on Linux, built under the LGPL and so without x264.
 
 ## Known hard parts
 

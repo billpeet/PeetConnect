@@ -26,6 +26,31 @@ Status: early development. Host, viewer and tray for Windows and for Linux with 
 Wayland (see [Linux](#linux)). Clean-room, no AnyDesk or RustDesk code.
 See [docs/PLAN.md](docs/PLAN.md) for architecture, decisions and milestones.
 
+## Install and update
+
+From the [releases](https://github.com/billpeet/PeetConnect/releases):
+
+- **Windows:** run `PeetConnect-<version>-setup.exe`. It installs for you alone, or for everyone
+  on the computer when run as administrator. The installer is not signed yet, so SmartScreen
+  warns about it.
+- **Linux:** unpack `PeetConnect-<version>-linux-x64.tar.gz` and run `./install.sh`. It installs into
+  `~/.local`, without root. See [Linux](#linux) for what it needs.
+
+Both update themselves once no viewer is connected, and put the version before back if the new
+host does not start. The tray's menu and the viewer's updates button show what is going on, and
+let you install at once or switch automatic installs off. So does the command line:
+
+```
+peet update                       # check and install now
+peet update --channel canary      # every change on master as soon as it is built
+peet update --channel stable      # finished releases (the default)
+peet update --automatic off       # ask before installing
+```
+
+Host and viewer need the same protocol version, so when a canary changes it, computers on Stable
+cannot connect to ones on Canary until the next release. How it works:
+[docs/PACKAGING.md](docs/PACKAGING.md#updates).
+
 ## Layout
 
 | Path | What |
@@ -36,7 +61,7 @@ See [docs/PLAN.md](docs/PLAN.md) for architecture, decisions and milestones.
 | `crates/peet-transport` | QUIC over two stacks: quinn on the tailnet, iroh off it (NAT traversal and relay). Device keys, TLS from them, the broker directory client, the SPAKE2 password exchange, tagged framed streams. |
 | `crates/peet-core` | Client core: choosing a path (Tailscale or broker), connect, handshake and pairing, control, video events, screenshots; `client.toml` and the known hosts. Shared by viewer, CLI and MCP. |
 | `crates/peet-broker-api` | The broker's directory API: wire types, nine-digit host IDs, request signing. |
-| `crates/peet-update` | The signed update check and installer launch the tray and `peet update` use. |
+| `crates/peet-update` | Updates: channels, the signed manifest, downloads, installing, and going back when a version does not work. |
 | `crates/peet-codec` | H.264 encode (Media Foundation hardware/software; openh264 behind an off-by-default feature for benchmarks) and decode (Media Foundation + DXVA), GPU colour conversion. On Linux both through FFmpeg: NVENC, VA-API or x264, and CUDA, VA-API or the CPU. |
 | `crates/peet-control` | Local control API of a running host: JSON lines over the `\\.\pipe\peetconnect-host` named pipe, or `$XDG_RUNTIME_DIR/peetconnect/host.sock` on Linux (status, sessions, notices; disconnect, pause, shutdown). |
 | `crates/peet-input` | Synthesises mouse and keyboard input with `SendInput`, or KWin's fake input on Linux; layout-independent key table. |
@@ -48,7 +73,7 @@ See [docs/PLAN.md](docs/PLAN.md) for architecture, decisions and milestones.
 | `bins/peet-tray` | Notification-area (system tray) app for the host: status icon, connected viewers, connect/disconnect notifications, disconnect, pause, start/stop host, start with Windows. |
 | `bins/peet-viewer` | GPUI viewer: home screen with tailnet devices, favourites and recents; `--connect <host>` for a direct session; `--loopback` test rig. |
 | `crates/peet-winres` | Build-script helper: embeds the app icon and version info in the Windows executables. |
-| `xtask` | Repository chores; `cargo xtask icons` regenerates `assets/peetconnect.ico` and `assets/icon-256.png` from the SVGs; `cargo xtask install-linux` installs on a Linux desktop. |
+| `xtask` | Repository chores; `cargo xtask icons` regenerates `assets/peetconnect.ico` and `assets/icon-256.png` from the SVGs; `cargo xtask dist` packages a release; `cargo xtask install-linux` installs a build on a Linux desktop. |
 
 ## Try it
 
@@ -235,7 +260,13 @@ because they let it share the screen with nobody there to click a consent prompt
 desktop it says so and stops. The viewer needs any Wayland compositor with `wp_viewporter`, though it
 has only been tried on KWin. The command line (`peet`) runs anywhere.
 
-Install for yourself, without root, into `~/.local`:
+The download from the releases needs glibc 2.36 or later (Debian 12, Ubuntu 24.04, Fedora 37) and
+the libraries a desktop has. It brings its own FFmpeg, which has no software encoder: to share the
+computer it needs a graphics card that encodes H.264, NVIDIA with driver 530 or later, or AMD or
+Intel with VA-API. Without one, build from source, which uses your distribution's FFmpeg and x264.
+The viewer needs no such card. `peet setup --remove` removes it.
+
+From source, also for yourself and into `~/.local`, but without updates:
 
 ```
 cargo xtask install-linux      # builds, then installs programs, menu entries and icons
@@ -266,8 +297,7 @@ The tray has the same menu as on Windows, and a left click opens the viewer. A d
 let in appears as a notification with Accept, Always allow and Deny, and in the tray's menu. If the
 service is not installed, the tray starts the host itself.
 
-Differences from Windows: no self-update (reinstall, or use your package manager), no
-`--loopback`, and wherever this page says `%APPDATA%\PeetConnect` and `%LOCALAPPDATA%\PeetConnect`,
+Differences from Windows: no `--loopback`, and wherever this page says `%APPDATA%\PeetConnect` and `%LOCALAPPDATA%\PeetConnect`,
 read `~/.config/PeetConnect` and `~/.local/share/PeetConnect`.
 
 ## Development

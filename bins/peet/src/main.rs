@@ -232,12 +232,12 @@ enum Command {
     /// List the computers this device has connected to, with their keys and broker IDs, and
     /// whether the broker says each is online.
     Hosts,
-    /// Check for a newer PeetConnect release and install it now.
-    Update {
-        /// Only report whether an update is available.
-        #[arg(long)]
-        check: bool,
-    },
+    /// Check for a newer version of PeetConnect and install it now, or choose which versions
+    /// this computer gets.
+    Update(update::Update),
+    /// Install the unpacked download for yourself, in ~/.local.
+    #[cfg(target_os = "linux")]
+    Setup(update::Setup),
     /// Print protocol constants for this build.
     Version,
 }
@@ -672,9 +672,13 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Mcp => {
             mcp::serve().await?;
         }
-        Command::Update { check } => {
+        Command::Update(args) => {
             let json = cli.json;
-            tokio::task::spawn_blocking(move || update::run(check, json)).await??;
+            tokio::task::spawn_blocking(move || update::run(&args, json)).await??;
+        }
+        #[cfg(target_os = "linux")]
+        Command::Setup(args) => {
+            tokio::task::spawn_blocking(move || update::setup(&args)).await??;
         }
         Command::Id {
             host: Some(host),

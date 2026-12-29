@@ -377,6 +377,40 @@ where
     }
 }
 
+/// The running host's status, for code that is not async. `None` when no host is running, and an
+/// error when there is one that does not answer within a few seconds.
+pub fn blocking_status() -> std::io::Result<Option<HostStatus>> {
+    use std::io::{Error, ErrorKind};
+
+    let first = async {
+        let stream = match connect().await {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let mut reader = tokio::io::BufReader::new(stream);
+        match read_message(&mut reader).await? {
+            Some(HostMessage::Status(status)) => Ok(Some(status)),
+            _ => Err(Error::from(ErrorKind::InvalidData)),
+        }
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), first)
+                .await
+                .map_err(|_| Error::from(ErrorKind::TimedOut))?
+        })
+}
+
 #[cfg(windows)]
 pub use pipe::{connect, ClientStream, ControlListener, ServerStream};
 #[cfg(unix)]

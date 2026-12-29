@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use peet_control::{HostMode, HostStatus, Notice, Request};
-use peet_update::{Scope, Status};
+use peet_update::{Channel, Status};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
@@ -41,9 +41,9 @@ use crate::host;
 use crate::link::{self, Shared};
 use crate::text::{
     duration, heading, key_fingerprint, notice_text, now_unix_ms, shorten, state_line, tooltip,
-    ways_to_pair, VERSION,
+    ways_to_pair,
 };
-use crate::update;
+use crate::update::{self, Updates};
 
 /// Notification-area callback message.
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -70,6 +70,8 @@ const CMD_UPDATE_NOW: usize = 9;
 const CMD_UPDATE_CHECK: usize = 10;
 const CMD_UPDATE_AUTO: usize = 11;
 const CMD_COPY_ID: usize = 12;
+/// Channels use CMD_CHANNEL + index.
+const CMD_CHANNEL: usize = 20;
 const SESSION_BASE: usize = 100;
 /// Paired devices use PAIRED_BASE + index.
 const PAIRED_BASE: usize = 200;
@@ -129,8 +131,8 @@ struct App {
     menu_paired: Vec<(String, String)>,
     /// Open accept prompts.
     prompts: Prompts,
-    /// The updater, for an installed copy: its install scope and command channel.
-    updater: Option<(Scope, std::sync::mpsc::Sender<update::Command>)>,
+    /// For a copy that updates itself.
+    updates: Option<Updates>,
 }
 
 thread_local! {
@@ -288,17 +290,7 @@ pub fn run(start_host: bool) -> Result<()> {
         };
     };
     let requests = link::spawn(shared.clone(), wake).context("starting the control link")?;
-    let updater = update::spawn(shared.clone(), wake);
-    if let Some(previous) = update::take_upgrade() {
-        shared
-            .lock()
-            .expect("shared poisoned")
-            .update_notices
-            .push((
-                format!("PeetConnect updated to {VERSION}"),
-                format!("Updated from {previous}."),
-            ));
-    }
+    let updates = update::spawn(&shared, wake);
 
     let app = App {
         hwnd,
@@ -311,7 +303,7 @@ pub fn run(start_host: bool) -> Result<()> {
         menu_sessions: Vec::new(),
         menu_paired: Vec::new(),
         prompts: Prompts::default(),
-        updater,
+        updates,
     };
     app.add_icon();
     app.refresh();
@@ -363,7 +355,8 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESU
                 app.refresh();
                 app.handle_access();
                 app.show_notices();
-                if app.shared.lock().expect("shared poisoned").quit {
+                let shared = app.shared.lock().expect("shared poisoned");
+                if shared.quit || shared.replaced {
                     // SAFETY: ends the message loop; cleanup happens after it returns.
                     unsafe { PostQuitMessage(0) };
                 }
@@ -554,9 +547,9 @@ impl App {
         }
     }
 
-    fn update_command(&self, command: update::Command) {
-        if let Some((_, tx)) = &self.updater {
-            let _ = tx.send(command);
+    fn update(&self, act: impl FnOnce(&Updates) -> Result<()>) {
+        if let Some(Err(err)) = self.updates.as_ref().map(act) {
+            self.balloon("Could not change updates", &format!("{err:#}"));
         }
     }
 
@@ -677,29 +670,49 @@ impl App {
             CMD_AUTOSTART,
             "Start with Windows",
         )?;
-        if let Some((scope, _)) = &self.updater {
-            let update = self.shared.lock().expect("shared poisoned").update.clone();
+        if let Some(updates) = &self.updates {
+            let (status, settings) = (updates.status(), updates.settings());
             separator()?;
-            if let Some(line) = update_line(&update) {
-                item(MF_STRING | MF_GRAYED, 0, &line)?;
+            if let Some(line) = status.line() {
+                item(MF_STRING | MF_GRAYED, 0, &shorten(&line))?;
             }
-            match &update {
-                Status::Ready { version, .. } => {
+            match &status {
+                Status::Ready { version, .. } | Status::Available { version } => {
                     item(
                         MF_STRING,
                         CMD_UPDATE_NOW,
                         &format!("Install PeetConnect {version} now"),
                     )?;
                 }
-                Status::Downloading { .. } | Status::Installing { .. } => {}
-                _ if *scope == Scope::User => {
+                Status::Checking | Status::Downloading { .. } | Status::Installing { .. } => {}
+                _ if updates.own() => {
+                    if matches!(
+                        status,
+                        Status::Failed {
+                            went_back: true,
+                            ..
+                        }
+                    ) {
+                        item(MF_STRING, CMD_UPDATE_NOW, "Try that update again")?;
+                    }
                     item(MF_STRING, CMD_UPDATE_CHECK, "Check for updates")?;
                 }
                 _ => {}
             }
-            if *scope == Scope::User {
+            // SAFETY: a fresh popup menu; `menu`, which `show_menu` destroys, takes it over.
+            let channels = unsafe { CreatePopupMenu() }?;
+            for (i, channel) in Channel::ALL.into_iter().enumerate() {
+                let label = wide(update::channel_label(channel));
+                let flags = check(channel == settings.channel());
+                // SAFETY: `label` outlives the call; the menu copies the text.
+                unsafe { AppendMenuW(channels, flags, CMD_CHANNEL + i, PCWSTR(label.as_ptr())) }?;
+            }
+            let label = wide("Update channel");
+            // SAFETY: as above.
+            unsafe { AppendMenuW(menu, MF_POPUP, channels.0 as usize, PCWSTR(label.as_ptr())) }?;
+            if updates.own() {
                 item(
-                    check(update::auto_install()),
+                    check(settings.automatic()),
                     CMD_UPDATE_AUTO,
                     "Install updates automatically",
                 )?;
@@ -806,14 +819,12 @@ impl App {
                 // SAFETY: ends the message loop; cleanup happens after it returns.
                 unsafe { PostQuitMessage(0) };
             }
-            CMD_UPDATE_NOW => self.update_command(update::Command::InstallNow),
-            CMD_UPDATE_CHECK => self.update_command(update::Command::CheckNow),
-            CMD_UPDATE_AUTO => {
-                if let Err(err) = update::set_auto_install(!update::auto_install()) {
-                    self.balloon("Could not change the update setting", &format!("{err:#}"));
-                }
-                // Let the updater act on the new setting now rather than at its next poll.
-                self.update_command(update::Command::Recheck);
+            CMD_UPDATE_NOW => self.update(Updates::install),
+            CMD_UPDATE_CHECK => self.update(Updates::check),
+            CMD_UPDATE_AUTO => self.update(|u| u.set_automatic(!u.settings().automatic())),
+            id if (CMD_CHANNEL..CMD_CHANNEL + Channel::ALL.len()).contains(&id) => {
+                let channel = Channel::ALL[id - CMD_CHANNEL];
+                self.update(|u| u.set_channel(channel));
             }
             id if id >= PAIRED_BASE => {
                 if let Some((key, describe)) = self.menu_paired.get(id - PAIRED_BASE) {
@@ -874,31 +885,6 @@ impl App {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
         }
-    }
-}
-
-/// The updater's state as a menu line, when there is something to say.
-fn update_line(status: &Status) -> Option<String> {
-    match status {
-        Status::Unknown | Status::UpToDate { .. } => None,
-        Status::Downloading { version } => Some(format!("Downloading PeetConnect {version}…")),
-        Status::Ready {
-            version,
-            automatic: true,
-            waiting_for,
-            ..
-        } if !waiting_for.is_empty() => Some(format!(
-            "PeetConnect {version} installs when {} closes",
-            waiting_for.join(" and ")
-        )),
-        Status::Ready {
-            version,
-            automatic: true,
-            ..
-        } => Some(format!("PeetConnect {version} installs shortly")),
-        Status::Ready { version, .. } => Some(format!("PeetConnect {version} is ready to install")),
-        Status::Installing { version } => Some(format!("Installing PeetConnect {version}…")),
-        Status::Failed { message, .. } => Some(shorten(&format!("Update failed: {message}"))),
     }
 }
 

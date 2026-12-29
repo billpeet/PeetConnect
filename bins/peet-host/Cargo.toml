@@ -11,6 +11,7 @@ rust-version.workspace = true
 peet-control.workspace = true
 peet-proto.workspace = true
 peet-transport.workspace = true
+peet-update.workspace = true
 
 anyhow.workspace = true
 clap.workspace = true
@@ -34,7 +35,6 @@ peet-input.workspace = true
 peet-tailscale.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-peet-update.workspace = true
 serde_json.workspace = true
 windows.workspace = true
 

@@ -4,10 +4,12 @@ use anyhow::{Context, Result};
 use ksni::menu::{CheckmarkItem, StandardItem, Submenu};
 use ksni::MenuItem;
 use peet_control::{AccessAnswer, HostStatus, Request};
+use peet_update::store::Settings;
+use peet_update::{Channel, Status};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Action, Event};
-use crate::text;
+use crate::{text, update};
 
 /// A device waiting for an answer.
 #[derive(Debug, Clone)]
@@ -26,6 +28,8 @@ pub struct Icon {
     pub service: bool,
     pub autostart: bool,
     pub questions: Vec<(u64, Question)>,
+    /// For a copy that updates itself.
+    pub updates: Option<(Status, Settings)>,
 }
 
 struct Pictures {
@@ -50,6 +54,7 @@ impl Icon {
             service: false,
             autostart: false,
             questions: Vec::new(),
+            updates: None,
         })
     }
 
@@ -191,6 +196,10 @@ impl ksni::Tray for Icon {
             self.autostart,
             Some(Action::ToggleAutostart),
         ));
+        if let Some((status, settings)) = &self.updates {
+            items.push(MenuItem::Separator);
+            items.extend(update_items(status, settings));
+        }
         items.push(MenuItem::Separator);
         items.push(item(
             if self.owns_host {
@@ -202,6 +211,46 @@ impl ksni::Tray for Icon {
         ));
         items
     }
+}
+
+fn update_items(status: &Status, settings: &Settings) -> Vec<MenuItem<Icon>> {
+    let mut items = Vec::new();
+    if let Some(line) = status.line() {
+        items.push(note(&text::shorten(&line)));
+    }
+    match status {
+        Status::Ready { version, .. } | Status::Available { version } => items.push(item(
+            &format!("Install PeetConnect {version} now"),
+            Action::InstallUpdate,
+        )),
+        Status::Checking | Status::Downloading { .. } | Status::Installing { .. } => {}
+        _ => {
+            if matches!(
+                status,
+                Status::Failed {
+                    went_back: true,
+                    ..
+                }
+            ) {
+                items.push(item("Try that update again", Action::InstallUpdate));
+            }
+            items.push(item("Check for updates", Action::CheckForUpdates));
+        }
+    }
+    let channels = Channel::ALL.map(|channel| {
+        check(
+            update::channel_label(channel),
+            channel == settings.channel(),
+            Some(Action::SetChannel(channel)),
+        )
+    });
+    items.push(submenu("Update channel", channels.into()));
+    items.push(check(
+        "Install updates automatically",
+        settings.automatic(),
+        Some(Action::ToggleAutomaticUpdates),
+    ));
+    items
 }
 
 fn question_menu(id: u64, question: &Question) -> MenuItem<Icon> {

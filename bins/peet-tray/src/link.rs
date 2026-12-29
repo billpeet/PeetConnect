@@ -20,15 +20,14 @@ pub struct Shared {
     pub notices: Vec<Notice>,
     /// Access requests and their ends, not yet handled by the UI thread.
     pub access: Vec<Notice>,
-    /// The updater's state (written by the updater thread).
-    #[cfg(windows)]
+    /// The updater's state.
     pub update: peet_update::Status,
     /// Updater notifications not yet shown: title and text.
-    #[cfg(windows)]
     pub update_notices: Vec<(String, String)>,
-    /// Set by the updater when the tray should quit for an install.
-    #[cfg(windows)]
+    /// The tray should quit for an installation.
     pub quit: bool,
+    /// Another version is installed now; the tray should start over as that one.
+    pub replaced: bool,
 }
 
 /// Starts the link thread. `wake` is called (from that thread) after every change.

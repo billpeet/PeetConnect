@@ -10,6 +10,7 @@ mod notify;
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,9 +18,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use ksni::TrayMethods as _;
 use peet_control::{AccessAnswer, HostStatus, Notice, Request};
+use peet_update::Channel;
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::link::{self, Shared};
+use crate::update::{self, Updates};
 use crate::{host, text};
 use icon::{Icon, Question};
 use notify::Notifier;
@@ -50,6 +53,10 @@ enum Action {
     OpenLog,
     CopyId,
     ToggleAutostart,
+    CheckForUpdates,
+    InstallUpdate,
+    ToggleAutomaticUpdates,
+    SetChannel(Channel),
     Quit,
 }
 
@@ -92,10 +99,14 @@ struct App {
     notifier: Notifier,
     /// A host this tray started; stopped when the tray quits.
     child: Option<Child>,
+    /// This tray is to have a host, whether or not that still runs.
+    hosting: bool,
     /// systemd runs the host.
     service: bool,
     /// Devices waiting for an answer, by request.
     questions: HashMap<u64, Question>,
+    /// For a copy that updates itself.
+    updates: Option<Updates>,
 }
 
 async fn main_loop(start_host: bool) -> Result<()> {
@@ -107,6 +118,7 @@ async fn main_loop(start_host: bool) -> Result<()> {
             let _ = events.send(Event::Update);
         }
     };
+    let updates = update::spawn(&shared, wake.clone());
     let requests = link::spawn(shared.clone(), wake).context("starting the control link")?;
     let icon = Icon::new(events.clone())?
         // At sign-in the panel may start after us; the icon appears when it does.
@@ -121,22 +133,31 @@ async fn main_loop(start_host: bool) -> Result<()> {
         icon,
         notifier,
         child: None,
+        hosting: false,
         service: tokio::task::block_in_place(host::service_installed),
         questions: HashMap::new(),
+        updates,
     };
-    app.refresh().await;
+    app.update().await;
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let grace = tokio::time::sleep(AUTOSTART_GRACE);
     tokio::pin!(grace);
     let mut starting = start_host;
+    let mut replaced = false;
     // The menu says how long each viewer has been connected.
     let mut minute = tokio::time::interval(Duration::from_mins(1));
     loop {
         tokio::select! {
             event = incoming.recv() => match event {
                 None | Some(Event::Menu(Action::Quit)) => break,
-                Some(Event::Update) => app.update().await,
+                Some(Event::Update) => {
+                    app.update().await;
+                    replaced = app.shared.lock().expect("shared poisoned").replaced;
+                    if replaced {
+                        break;
+                    }
+                }
                 Some(Event::Menu(action)) => app.act(action).await,
                 Some(Event::Answered(id, answer)) => {
                     app.request(Request::AnswerAccess { id, answer });
@@ -154,11 +175,28 @@ async fn main_loop(start_host: bool) -> Result<()> {
             _ = tokio::signal::ctrl_c() => break,
         }
     }
+    // One that does not start is a reason to go back, and the version before then needs its host.
+    let had_host = app.hosting;
     if app.child_running() {
         app.stop_host();
     }
     app.icon.shutdown().await;
+    if replaced {
+        return Err(start_over(had_host || starting));
+    }
     Ok(())
+}
+
+/// Becomes the tray of the version that is installed now. Returns only if that fails.
+fn start_over(start_host: bool) -> anyhow::Error {
+    let Some(installation) = peet_update::installation() else {
+        return anyhow::anyhow!("not installed any more");
+    };
+    let mut command = Command::new(peet_update::program(&installation, "peet-tray"));
+    if !start_host {
+        command.arg("--no-host");
+    }
+    anyhow::Error::from(command.exec()).context("starting the new tray")
 }
 
 impl App {
@@ -179,11 +217,12 @@ impl App {
 
     /// Takes in what the control link brought.
     async fn update(&mut self) {
-        let (access, notices, running) = {
+        let (access, notices, update_notices, running) = {
             let mut shared = self.shared.lock().expect("shared poisoned");
             (
                 std::mem::take(&mut shared.access),
                 std::mem::take(&mut shared.notices),
+                std::mem::take(&mut shared.update_notices),
                 shared.status.is_some(),
             )
         };
@@ -197,6 +236,9 @@ impl App {
             }
         }
         if let Some((title, body)) = text::notice_text(&notices) {
+            self.notifier.say(&title, &body).await;
+        }
+        for (title, body) in update_notices {
             self.notifier.say(&title, &body).await;
         }
         self.refresh().await;
@@ -239,6 +281,7 @@ impl App {
             .map(|(id, question)| (*id, question.clone()))
             .collect();
         questions.sort_by_key(|(id, _)| *id);
+        let updates = self.updates.as_ref().map(|u| (u.status(), u.settings()));
         self.icon
             .update(|icon| {
                 icon.status = status;
@@ -246,6 +289,7 @@ impl App {
                 icon.service = service;
                 icon.autostart = autostart;
                 icon.questions = questions;
+                icon.updates = updates;
             })
             .await;
     }
@@ -279,12 +323,28 @@ impl App {
                 "Could not change starting at sign-in",
                 host::set_autostart(!host::autostart_enabled()),
             ),
+            Action::CheckForUpdates => self.change_updates(Updates::check),
+            Action::InstallUpdate => self.change_updates(Updates::install),
+            Action::ToggleAutomaticUpdates => {
+                self.change_updates(|u| u.set_automatic(!u.settings().automatic()))
+            }
+            Action::SetChannel(channel) => self.change_updates(|u| u.set_channel(channel)),
             Action::Quit => return,
         };
         if let Err(err) = result {
             self.notifier.say(what, &format!("{err:#}")).await;
         }
         self.refresh().await;
+    }
+
+    fn change_updates(
+        &self,
+        act: impl FnOnce(&Updates) -> Result<()>,
+    ) -> (&'static str, Result<()>) {
+        (
+            "Could not change updates",
+            self.updates.as_ref().map_or(Ok(()), act),
+        )
     }
 
     /// Starts the host, or restarts it when systemd runs it.
@@ -295,7 +355,10 @@ impl App {
         } else if self.child_running() {
             Ok(())
         } else {
-            host::start().map(|child| self.child = Some(child))
+            host::start().map(|child| {
+                self.child = Some(child);
+                self.hosting = true;
+            })
         };
         if let Err(err) = result {
             self.notifier
@@ -308,6 +371,7 @@ impl App {
     /// Asks the host to stop and, if it is ours, waits for it (killing it after a grace period
     /// so a wedged host cannot keep sharing the screen).
     fn stop_host(&mut self) {
+        self.hosting = false;
         self.request(Request::Shutdown);
         if let Some(mut child) = self.child.take() {
             tokio::task::block_in_place(|| host::wait_or_kill(&mut child, Duration::from_secs(3)));

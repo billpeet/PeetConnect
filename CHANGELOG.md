@@ -7,6 +7,17 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 
 ### Added
 
+- Two update channels. Stable has the finished releases; Canary has every change as soon as it is
+  built. Choose in the tray's menu, in the viewer, or with `peet update --channel`.
+- The viewer shows updates: what the updater is doing, a button to install and restart, the
+  channel, and what is new since the version you used before.
+- If an update leaves the host unable to start, the version before it comes back by itself, and
+  that update is not tried again unless you ask for it.
+- A download for Linux that installs into `~/.local` without root, brings its own FFmpeg and updates
+  itself. Sharing a computer with it needs a graphics card that encodes H.264.
+- Updates are not downloaded over a metered connection unless you ask, and a download is kept when
+  the computer restarts.
+- `peet update --automatic on|off`.
 - Linux, on KDE Plasma 6 under Wayland: the host, the viewer and the tray. `cargo xtask
   install-linux` installs them for the current user, and `packaging/linux` has an Arch package.
   - The host captures through KWin and PipeWire and encodes with NVENC, VA-API or x264. It streams

@@ -173,6 +173,8 @@ mod remote;
 mod thumbs;
 #[cfg(any(windows, target_os = "linux"))]
 mod ui;
+#[cfg(any(windows, target_os = "linux"))]
+mod updates;
 
 /// A frame ready for the GPUI image path, which only the loopback rig uses.
 #[cfg(any(windows, target_os = "linux"))]
@@ -211,6 +213,7 @@ mod app {
     use crate::pipeline::{self, Output};
     use crate::present::{Edges, NativeWindow, Placement, SharedPlacement};
     use crate::remote::{self, RemoteShared};
+    use crate::updates::{self, Updates};
     use crate::{thumbs, ui, Cli, UiFrame};
     #[cfg(windows)]
     use crate::{CaptureBackend, PresentMode};
@@ -467,6 +470,9 @@ mod app {
         request_access: bool,
         /// The stream-quality popover is open.
         quality_open: bool,
+        updates: Updates,
+        /// The updates popover is open.
+        updates_open: bool,
         /// The details panel, when open.
         panel: Option<Panel>,
         /// The name being edited in the details panel.
@@ -513,11 +519,19 @@ mod app {
             rx: Receiver<UiFrame>,
             win_tx: Sender<NativeWindow>,
             placement: SharedPlacement,
-            config: ViewerConfig,
+            mut config: ViewerConfig,
             defaults: SessionDefaults,
             initial_target: Option<String>,
             cx: &mut Context<Self>,
         ) -> Self {
+            let updates = Updates::start(config.news_read.as_deref());
+            // Nothing is new to someone who starts with this version.
+            if updates.news().is_empty()
+                && config.news_read.as_deref() != Some(peet_update::VERSION)
+            {
+                config.news_read = Some(peet_update::VERSION.into());
+                config.save();
+            }
             let pending = initial_target.map(|t| (t.clone(), t));
             let (password, request_access) = (
                 defaults.password.clone().unwrap_or_default(),
@@ -544,6 +558,8 @@ mod app {
                 offer_accept: false,
                 request_access,
                 quality_open: false,
+                updates,
+                updates_open: false,
                 panel: None,
                 name_edit: String::new(),
                 thumbs: thumbs::Cache::default(),
@@ -963,6 +979,7 @@ mod app {
                 }
                 "escape" if self.field == Field::Name => self.cancel_rename(),
                 "escape" if self.quality_open => self.quality_open = false,
+                "escape" if self.updates_open => self.updates_open = false,
                 "escape" if self.panel.is_some() => self.close_panel(),
                 // GPUI gives the space bar no key_char; names need it.
                 "space" if !m.control && !m.alt && !m.platform => self.field_mut().push(' '),
@@ -1502,6 +1519,7 @@ mod app {
         /// Clicks on the home screen's background close the popover and the panel.
         fn dismiss_overlays(&mut self) {
             self.quality_open = false;
+            self.updates_open = false;
             if self.panel.is_some() {
                 self.close_panel();
             }
@@ -1992,6 +2010,7 @@ mod app {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.quality_open = !this.quality_open;
+                    this.updates_open = false;
                     cx.notify();
                 }))
                 .child(ui::icon("sliders", 15.0, ui::color::TEXT2))
@@ -2063,6 +2082,274 @@ mod app {
                 ));
             }
             wrap.into_any_element()
+        }
+
+        /// Closes this viewer and opens the one that is installed now.
+        fn start_over(&mut self, cx: &mut Context<Self>) {
+            match self.updates.start_over() {
+                Ok(()) => cx.quit(),
+                Err(err) => self.last_error = Some(format!("Could not start again: {err}")),
+            }
+        }
+
+        /// The updates button and, when open, its popover: what the updater is doing, the
+        /// channel, and what changed.
+        fn updates_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+            use peet_update::{Channel, Status};
+
+            let view = self.updates.view();
+            let news = self.updates.news();
+            let status = view.map(|v| &v.status);
+            // Worth a word on the button, not only a dot.
+            let ready = match status {
+                Some(Status::Ready { .. }) => Some("Update"),
+                Some(Status::Installed { .. }) => Some("Restart to update"),
+                _ => None,
+            };
+            let unread =
+                !news.is_empty() && self.config.news_read.as_deref() != Some(peet_update::VERSION);
+            let tip = match ready {
+                Some(_) => "A new version is ready",
+                None if unread => "See what is new",
+                None => "Updates",
+            };
+            let button = div()
+                .id("updates")
+                .h(px(36.0))
+                .min_w(px(36.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(if self.updates_open || ready.is_some() {
+                    ui::color::ACCENT
+                } else {
+                    ui::color::BORDER2
+                }))
+                .bg(rgb(ui::color::FIELD))
+                .hover(|s| s.bg(rgb(0x20242b)))
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_sm()
+                .text_color(rgb(ui::color::TEXT))
+                .when(!self.updates_open, |b| b.tooltip(ui::tooltip(tip, None)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.updates_open = !this.updates_open;
+                    this.quality_open = false;
+                    cx.notify();
+                }))
+                .child(ui::icon("download", 15.0, ui::color::TEXT2))
+                .children(ready)
+                .when(unread && ready.is_none(), |b| {
+                    b.child(ui::dot(ui::color::ACCENT, 7.0))
+                });
+            let mut wrap = div().relative().flex_none().child(button);
+            if !self.updates_open {
+                return wrap.into_any_element();
+            }
+
+            let muted = || div().text_xs().text_color(rgb(ui::color::MUTED));
+            let mut menu = div()
+                .id("updates-menu")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .absolute()
+                .top(px(42.0))
+                .right_0()
+                .w(px(360.0))
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .rounded_lg()
+                .bg(rgb(0x23272f))
+                .border_1()
+                .border_color(rgb(0x3a404c))
+                .shadow_lg()
+                .text_sm()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("PeetConnect {}", peet_update::VERSION)),
+                );
+            if let Some(view) = view {
+                let line = view.status.line().unwrap_or_else(|| match view.status {
+                    Status::UpToDate { checked } => {
+                        format!("Up to date, checked {}", ui::ago(checked, unix_now()))
+                    }
+                    _ => "Checks for updates by itself".into(),
+                });
+                menu = menu.child(muted().child(line));
+                let action = match &view.status {
+                    Status::Ready { .. } | Status::Available { .. } => Some((
+                        if matches!(view.status, Status::Available { .. }) {
+                            "Download and install"
+                        } else if view.everyone {
+                            "Close and update"
+                        } else {
+                            "Restart to update"
+                        },
+                        ui::Kind::Primary,
+                    )),
+                    Status::Installed { .. } => Some(("Restart now", ui::Kind::Primary)),
+                    Status::Checking | Status::Downloading { .. } | Status::Installing { .. } => {
+                        None
+                    }
+                    _ => Some(("Check for updates", ui::Kind::Ghost)),
+                };
+                if let Some((label, kind)) = action {
+                    menu = menu.child(ui::button("update-action", None, label, kind).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            match this.updates.view().map(|v| &v.status) {
+                                Some(Status::Installed { .. }) => this.start_over(cx),
+                                Some(Status::Ready { .. } | Status::Available { .. }) => {
+                                    this.updates.install();
+                                }
+                                _ => this.updates.check(),
+                            }
+                            cx.notify();
+                        }),
+                    ));
+                }
+                if let Status::Failed {
+                    went_back: true, ..
+                } = &view.status
+                {
+                    menu = menu.child(
+                        ui::button(
+                            "update-again",
+                            None,
+                            "Try that update again",
+                            ui::Kind::Ghost,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updates.install();
+                            cx.notify();
+                        })),
+                    );
+                }
+                let channel = view.settings.channel();
+                let mut channels = div().flex().gap_1();
+                for (i, choice) in Channel::ALL.into_iter().enumerate() {
+                    channels = channels.child(Self::chip(
+                        ("channel", i),
+                        choice.title().into(),
+                        channel == choice,
+                        cx.listener(move |this, _, _, cx| {
+                            this.updates.set_channel(choice);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                let automatic = view.automatic;
+                menu = menu
+                    .child(div().h(px(2.0)))
+                    .child(channels)
+                    .child(muted().child(match channel {
+                        Channel::Stable => "Finished releases.",
+                        Channel::Canary => {
+                            "Every change as soon as it is built. Computers on different \
+                             channels may need the same version to connect."
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id("automatic")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.updates.set_automatic(!automatic);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(rgb(ui::color::BORDER2))
+                                    .when(automatic, |b| {
+                                        b.bg(rgb(ui::color::ACCENT))
+                                            .child(ui::icon("check", 12.0, 0xffffff))
+                                    }),
+                            )
+                            .child("Install when nothing is in use"),
+                    );
+            } else {
+                menu = menu.child(muted().child(
+                    "This copy does not update itself: it was built here, or belongs to a \
+                     package manager.",
+                ));
+            }
+            if let Some(error) = &self.updates.error {
+                menu = menu.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ui::color::ERROR))
+                        .child(error.clone()),
+                );
+            }
+            if !news.is_empty() && !self.updates.news_open {
+                menu = menu.child(
+                    ui::button("whats-new", None, "What's new", ui::Kind::Ghost).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.updates.news_open = true;
+                            this.config.news_read = Some(peet_update::VERSION.into());
+                            this.config.save();
+                            cx.notify();
+                        }),
+                    ),
+                );
+            } else if !news.is_empty() {
+                menu = menu.child(
+                    div()
+                        .id("news")
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgb(ui::color::BORDER2))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(news.iter().map(Self::news_line)),
+                );
+            }
+            wrap = wrap.child(deferred(menu));
+            wrap.into_any_element()
+        }
+
+        fn news_line(line: &updates::Line) -> gpui::Div {
+            use updates::Line;
+            let (text, base) = match line {
+                Line::Title(text) => (text, div().font_weight(FontWeight::BOLD)),
+                Line::Heading(text) => (
+                    text,
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui::color::MUTED)),
+                ),
+                Line::Text(text) => (text, div().text_color(rgb(ui::color::TEXT2))),
+                Line::Point(depth, text) => {
+                    return div()
+                        .flex()
+                        .gap_2()
+                        .pl(px(*depth as f32 * 14.0))
+                        .text_color(rgb(ui::color::TEXT2))
+                        .child(div().flex_none().child("\u{2022}"))
+                        .child(div().flex_1().min_w_0().child(text.clone()));
+                }
+            };
+            base.child(text.clone())
         }
 
         fn section(icon: &'static str, title: &'static str, detail: Option<String>) -> gpui::Div {
@@ -2389,9 +2676,7 @@ mod app {
                 .chain(this_device)
                 .chain(broker_peers.iter().cloned())
                 .collect();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            let now = unix_now();
             let query = self.address.trim().to_string();
 
             // Saved hosts as cards, the rest of the tailnet as rows; the search box filters both.
@@ -2494,7 +2779,8 @@ mod app {
                             })),
                     )
                 })
-                .child(self.quality_menu(cx));
+                .child(self.quality_menu(cx))
+                .child(self.updates_menu(cx));
 
             let mut column = div()
                 .flex()
@@ -3181,6 +3467,12 @@ mod app {
     }
 
     /// Case-insensitive substring search over a host's names; an empty query matches all.
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
     fn query_matches(query: &str, fields: &[&str]) -> bool {
         if query.is_empty() {
             return true;
@@ -3352,6 +3644,7 @@ mod app {
                 tracing::warn!("the video did not stop in time; exiting");
                 std::process::exit(0);
             }
+            self.updates.leave();
         }
     }
 
@@ -3416,6 +3709,9 @@ mod app {
                 .on_mouse_move(cx.listener(Self::track_pointer));
 
             if self.mode == Mode::Remote && self.screen == Screen::Home {
+                if self.updates.poll() {
+                    self.start_over(cx);
+                }
                 return root.child(self.render_home(window, cx));
             }
 

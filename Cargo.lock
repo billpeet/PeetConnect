@@ -3311,9 +3311,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "system-configuration 0.7.0",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]
@@ -5527,7 +5529,6 @@ dependencies = [
  "peet-control",
  "peet-update",
  "peet-winres",
- "serde_json",
  "tokio",
  "windows 0.62.2",
  "zbus 6.6.0",
@@ -5539,9 +5540,16 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "dirs 7.0.0",
+ "flate2",
+ "peet-control",
+ "reqwest",
  "ring",
+ "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde_json",
+ "tar",
  "windows 0.62.2",
 ]
 
@@ -5562,6 +5570,7 @@ dependencies = [
  "peet-input",
  "peet-proto",
  "peet-tailscale",
+ "peet-update",
  "peet-wayland",
  "peet-winres",
  "raw-window-handle",
@@ -6367,6 +6376,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -7655,6 +7665,17 @@ dependencies = [
 
 [[package]]
 name = "system-configuration"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.9.4",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
@@ -7702,6 +7723,16 @@ dependencies = [
  "core-foundation-sys",
  "libc",
  "objc",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]
