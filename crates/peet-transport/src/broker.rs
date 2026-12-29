@@ -273,16 +273,23 @@ impl Drop for BrokerEndpoint {
         // iroh wants an orderly close: dropping an open endpoint aborts it and logs an error.
         // A failed dial drops the endpoint on its way out, so this has to cover every path.
         if !self.inner.is_closed() {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let endpoint = self.inner.clone();
-                let task = runtime.spawn(async move { endpoint.close().await });
-                CLOSING.lock().expect("closing list poisoned").push(task);
-            }
+            let endpoint = self.inner.clone();
+            close_in_background(async move { endpoint.close().await });
         }
     }
 }
 
-/// Closes started by [`BrokerEndpoint`]'s `Drop`, for [`finish_closing`].
+/// Runs `close` on the current runtime, if there is one, where [`finish_closing`] finds it.
+pub(crate) fn close_in_background(close: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let task = runtime.spawn(close);
+        let mut closing = CLOSING.lock().expect("closing list poisoned");
+        closing.retain(|task| !task.is_finished());
+        closing.push(task);
+    }
+}
+
+/// Closes started when an endpoint was dropped, for [`finish_closing`].
 static CLOSING: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
     std::sync::Mutex::new(Vec::new());
 
