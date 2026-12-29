@@ -1,4 +1,5 @@
-//! `cargo xtask dist`: build the release binaries and package them.
+//! `cargo xtask dist`: build the release binaries and package them for Windows. (For Linux see
+//! `linux.rs`.)
 //!
 //! Output in `target/dist/`:
 //! - `stage/`: the files that ship (the four binaries and `LICENSE.txt`)
@@ -17,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use crate::repo_root;
 
 /// The binaries that ship. `peet-bench` is a development tool and stays out.
-const BINARIES: [&str; 4] = ["peet-tray", "peet-host", "peet-viewer", "peet"];
+pub const BINARIES: [&str; 4] = ["peet-tray", "peet-host", "peet-viewer", "peet"];
 
 pub fn dist(args: &[String]) -> Result<()> {
     let mut build = true;
@@ -35,14 +36,7 @@ pub fn dist(args: &[String]) -> Result<()> {
     let version = env!("CARGO_PKG_VERSION");
 
     if build {
-        let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-        cargo
-            .current_dir(&root)
-            .args(["build", "--release", "--locked"]);
-        for bin in BINARIES {
-            cargo.args(["-p", bin]);
-        }
-        run(&mut cargo, "cargo build")?;
+        build_release(&root)?;
     }
 
     let dist = root.join("target").join("dist");
@@ -96,6 +90,18 @@ pub fn dist(args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Builds the binaries that ship.
+pub fn build_release(root: &Path) -> Result<()> {
+    let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cargo
+        .current_dir(root)
+        .args(["build", "--release", "--locked"]);
+    for bin in BINARIES {
+        cargo.args(["-p", bin]);
+    }
+    run(&mut cargo, "cargo build")
 }
 
 fn copy(from: &Path, to: &Path) -> Result<()> {

@@ -294,12 +294,15 @@ fn status(state: &HostState, listen: &str) -> HostStatus {
         admits_anyone: state.config.admits_anyone(),
         pin_required: state.config.pin.is_some(),
         config_path: hub.config_path.as_ref().map(|p| p.display().to_string()),
+        #[cfg(windows)]
         log_path: state.config.follow_desktop.then(|| {
             crate::machine::log_dir()
                 .join("host.log")
                 .display()
                 .to_string()
         }),
+        #[cfg(not(windows))]
+        log_path: None,
         host_key: Some(state.host_key.to_string()),
         broker: hub.broker.lock().expect("broker poisoned").clone(),
         paired: state.auth.paired.list(),
@@ -347,11 +350,7 @@ pub async fn serve(state: Arc<HostState>, listen: String) {
     }
 }
 
-async fn client(
-    state: Arc<HostState>,
-    listen: String,
-    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
-) {
+async fn client(state: Arc<HostState>, listen: String, pipe: peet_control::ServerStream) {
     tracing::debug!("control client connected");
     let (reader, mut writer) = tokio::io::split(pipe);
     let mut reader = BufReader::new(reader);

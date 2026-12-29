@@ -5,6 +5,32 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 
 ## Unreleased
 
+### Added
+
+- Linux, on KDE Plasma 6 under Wayland: the host, the viewer and the tray. `cargo xtask
+  install-linux` installs them for the current user, and `packaging/linux` has an Arch package.
+  - The host captures through KWin and PipeWire and encodes with NVENC, VA-API or x264. It streams
+    monitors and single windows, takes mouse, keyboard and text input, syncs the clipboard, and
+    keeps working while the screen is locked. `peet-host --install` runs it as a systemd user
+    service from sign-in on.
+  - The viewer decodes with CUDA, VA-API or the CPU.
+  - The tray has the Windows menu; left click opens the viewer. Requests to be let in are
+    notifications with Accept, Always allow and Deny.
+
+### Fixed
+
+- The Windows host could crash when a window was captured (a screenshot or a single-window stream)
+  more than about ten seconds after the previous capture.
+- Input from different connections no longer mixes: `peet key` right after `peet type` waits until
+  the text has been typed.
+- Streams captured with Windows.Graphics.Capture, such as single windows, drop fewer pictures
+  at 60 fps.
+- A `peet` command ends its session as it exits. The host often kept it open for another eight
+  seconds.
+- The viewer follows the host's displays during a session. It used to stretch the picture after a
+  resolution change, and stayed on a display that had been unplugged. Now it moves to the primary
+  display, and displays that appear join the list. This needs the new version on the host.
+
 ## 0.5.0 - 2026-11-29
 
 Host and viewer must both be 0.5: the connection protocol changed (version 3), and older viewers

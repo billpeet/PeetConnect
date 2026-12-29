@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=PeetConnect
+GenericName=Remote Desktop
+Comment=See and control your other computers
+Exec=@BIN@/peet-viewer
+Icon=peetconnect
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;tailscale;screen;
+StartupWMClass=peetconnect
+# The clipboard while unfocused, on Plasma releases that restrict it.
+X-KDE-Wayland-Interfaces=ext_data_control_manager_v1

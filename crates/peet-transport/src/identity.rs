@@ -204,7 +204,7 @@ impl DeviceKey {
         let key = Self::generate()?;
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         {
-            let mut file = std::fs::File::create(&tmp).map_err(io)?;
+            let mut file = create_private(&tmp).map_err(io)?;
             writeln!(file, "{FILE_HEADER}{}", hex(&key.seed)).map_err(io)?;
             file.sync_all().map_err(io)?;
         }
@@ -218,6 +218,20 @@ impl DeviceKey {
             Err(err) => Err(io(err)),
         }
     }
+}
+
+/// Creates (or empties) a file for secrets. On Unix only its owner can read it, whatever the
+/// umask says; on Windows it takes its folder's rules, which are private under the profile.
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    // The mode above only applies to a new file.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
 }
 
 /// Writes `key` as text to `path` (the host's `host.pub`), replacing what was there.

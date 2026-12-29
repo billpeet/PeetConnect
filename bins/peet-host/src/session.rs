@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use peet_capture::windows::{describe_window, enumerate_monitors, enumerate_windows, Backend};
+use peet_capture::platform::{describe_window, enumerate_monitors, enumerate_windows};
 use peet_capture::{MonitorDesc, WindowDesc};
 use peet_control::{AccessAnswer, PairedBy};
 use peet_proto::{
@@ -28,6 +28,7 @@ use crate::auth::{Authoriser, Denied, Identity};
 use crate::config::HostConfig;
 use crate::control::{Ask, ControlHub, ACCESS_TIMEOUT_SECS};
 use crate::stream::{Source, StreamParams, VideoStream};
+use crate::turns::{Turn, INPUT};
 
 /// Shared across sessions.
 #[derive(Debug)]
@@ -412,7 +413,7 @@ async fn control_loop(
     session_id: SessionId,
     mut send: FramedSend,
     mut recv: FramedRecv,
-    monitors: Vec<MonitorDesc>,
+    mut monitors: Vec<MonitorDesc>,
     kick: &tokio::sync::Notify,
 ) -> Result<&'static str> {
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMessage>(256);
@@ -443,6 +444,15 @@ async fn control_loop(
             .name(format!("clipboard-{}", session_id.0))
             .spawn(move || clipboard_watcher(&tx, &last_set, &stop))
             .context("spawning clipboard watcher")?;
+    }
+    let (layout_tx, mut layout_rx) = mpsc::channel::<Vec<MonitorDesc>>(1);
+    {
+        let known = monitors.clone();
+        let stop = watcher_stop.clone();
+        std::thread::Builder::new()
+            .name(format!("layout-{}", session_id.0))
+            .spawn(move || crate::layout::watch(known, &layout_tx, &stop))
+            .context("spawning layout watcher")?;
     }
     let _stop_on_exit = StopOnDrop(watcher_stop);
 
@@ -486,6 +496,7 @@ async fn control_loop(
                         let params = StreamParams {
                             fps: max_fps.map_or(state.config.fps, |f| u32::from(f).min(state.config.fps)).max(1),
                             bitrate_kbps: max_bitrate_kbps.map_or(state.config.max_bitrate_kbps, |b| b.min(state.config.max_bitrate_kbps)).max(200),
+                            #[cfg(windows)]
                             backend: parse_backend(&state.config.capture),
                             follow_desktop: state.config.follow_desktop,
                             window_popups: state.config.window_popups,
@@ -522,7 +533,10 @@ async fn control_loop(
                     }
                     ControlMessage::FocusWindow { window } => {
                         let follow_desktop = state.config.follow_desktop;
+                        // Focus decides where typing goes, so it takes a turn like a key does.
+                        let turn = INPUT.take();
                         tokio::task::spawn_blocking(move || {
+                            turn.wait();
                             let _desktop = follow_desktop.then(crate::desktop::attach_input_desktop).flatten();
                             if let Err(err) = crate::window::focus(window.0) {
                                 tracing::info!(window = window.0, %err, "focus failed");
@@ -595,6 +609,39 @@ async fn control_loop(
                 let Some(msg) = outgoing else { return Ok("control channel closed") };
                 send.send(&msg).await?;
             }
+            Some(layout) = layout_rx.recv() => {
+                tracing::info!(
+                    session = session_id.0,
+                    monitors = %layout.iter().map(|m| format!(
+                        "{} {}x{}+{}+{}", m.name, m.bounds.width, m.bounds.height, m.bounds.x, m.bounds.y
+                    )).collect::<Vec<_>>().join(", "),
+                    "monitor layout changed"
+                );
+                // The viewer needs the new shape before the first picture that has it.
+                send.send(&ControlMessage::MonitorsChanged {
+                    monitors: layout.iter().map(MonitorDesc::to_proto).collect(),
+                })
+                .await?;
+                for old in std::mem::replace(&mut monitors, layout) {
+                    let source = SourceId::Monitor(old.id);
+                    let Some(stream) = streams.get(&source) else { continue };
+                    let params = stream.params.clone();
+                    match monitors.iter().find(|m| m.id == old.id) {
+                        Some(new) if !stream.finished() && !crate::stream::moved(&old, new) => {}
+                        Some(new) => {
+                            // Stop the old one first: a monitor can be captured once.
+                            streams.remove(&source);
+                            streams.insert(source, VideoStream::start(
+                                connection.clone(), Source::Monitor(new.clone()), params, ctl_tx.clone(), session_start,
+                            ));
+                        }
+                        None => {
+                            streams.remove(&source);
+                            tracing::info!(session = session_id.0, %source, "monitor gone; stream stopped");
+                        }
+                    }
+                }
+            }
             () = kick.notified() => {
                 drop(streams);
                 send.send(&ControlMessage::Disconnect {
@@ -658,7 +705,7 @@ fn clipboard_watcher(
 }
 
 /// Input arrives on its own stream. Each stream gets a task that injects every event into the
-/// interactive desktop via `SendInput`. Injection runs on a dedicated blocking thread so a slow
+/// interactive desktop. Injection runs on a dedicated blocking thread so a slow
 /// FFI call never stalls the async runtime, and so every event for a stream keeps the same
 /// desktop attachment.
 async fn accept_input_streams(connection: Connection, session_id: SessionId, follow_desktop: bool) {
@@ -679,11 +726,12 @@ async fn accept_input_streams(connection: Connection, session_id: SessionId, fol
 
 /// Reads input events off one stream and feeds them to a blocking injector thread.
 async fn inject_input_stream(mut recv: FramedRecv, session_id: SessionId, follow_desktop: bool) {
-    // A bounded channel bridges async reads to the synchronous SendInput thread. Input is tiny,
-    // so a shallow queue keeps latency low while absorbing short stalls.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<InputEvent>(256);
+    // A bounded channel bridges async reads to the synchronous injector thread. Input is tiny,
+    // so a shallow queue keeps latency low while absorbing short stalls. Each event joins the
+    // queue for the desktop (see [`crate::turns`]) as it arrives.
+    let (tx, mut rx) = mpsc::channel::<(InputEvent, Option<Turn<'static>>)>(256);
     let worker = std::thread::spawn(move || {
-        // SendInput targets this thread's desktop, so follow the input desktop when running as
+        // On Windows, SendInput targets this thread's desktop, so follow the input desktop when running as
         // the service worker. The guard is held for the thread's lifetime.
         let _desktop = follow_desktop
             .then(crate::desktop::attach_input_desktop)
@@ -691,7 +739,10 @@ async fn inject_input_stream(mut recv: FramedRecv, session_id: SessionId, follow
         let mut injector = peet_input::Injector::new();
         let mut count: u64 = 0;
         let mut failed: u64 = 0;
-        while let Ok(event) = rx.recv() {
+        while let Some((event, turn)) = rx.blocking_recv() {
+            if let Some(turn) = &turn {
+                turn.wait();
+            }
             if let Err(err) = injector.inject(&event) {
                 // Say so once per stream: a host that sees but cannot control is otherwise silent.
                 if failed == 0 {
@@ -712,7 +763,8 @@ async fn inject_input_stream(mut recv: FramedRecv, session_id: SessionId, follow
         count
     });
     while let Ok(Some(event)) = recv.recv::<InputEvent>().await {
-        if tx.send(event).is_err() {
+        let turn = (!matches!(event, InputEvent::MouseMove { .. })).then(|| INPUT.take());
+        if tx.send((event, turn)).await.is_err() {
             break;
         }
     }
@@ -723,7 +775,9 @@ async fn inject_input_stream(mut recv: FramedRecv, session_id: SessionId, follow
     tracing::debug!(session = session_id.0, count, "input stream ended");
 }
 
-pub fn parse_backend(name: &str) -> Backend {
+#[cfg(windows)]
+pub fn parse_backend(name: &str) -> peet_capture::windows::Backend {
+    use peet_capture::windows::Backend;
     match name {
         "dxgi" => Backend::Dxgi,
         "gdi" => Backend::Gdi,

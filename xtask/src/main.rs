@@ -7,10 +7,13 @@
 //!   artwork.
 //! - `dist`: build the release binaries, then stage, zip and build the installer
 //!   (see `dist.rs`).
+//! - `install-linux`, `uninstall-linux`: the binaries, desktop entries and icon on a Linux
+//!   desktop (see `linux.rs`).
 //! - `release`, `check-tag`, `notes`, `manifest`, `keygen`: versioning and the signed update
 //!   manifest (see `release.rs`).
 
 mod dist;
+mod linux;
 mod release;
 
 use std::fs;
@@ -38,14 +41,16 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("icons") => icons(),
         Some("dist") => dist::dist(&args[1..]),
+        Some("install-linux") => linux::install(&args[1..]),
+        Some("uninstall-linux") => linux::uninstall(&args[1..]),
         Some("release") => release::release(&args[1..]),
         Some("check-tag") => release::check_tag(&args[1..]),
         Some("notes") => release::notes(&args[1..]),
         Some("manifest") => release::manifest(&args[1..]),
         Some("keygen") => release::keygen(&args[1..]),
         _ => bail!(
-            "usage: cargo xtask <icons | dist [--no-build] [--no-installer] | release <version> \
-             | check-tag <tag> | notes [<version>] | manifest | keygen <private-key-file>>"
+            "usage: cargo xtask <icons | dist [--no-build] [--no-installer] \
+             | install-linux | uninstall-linux | release <version> | check-tag <tag> | notes [<version>] | manifest | keygen <private-key-file>>"
         ),
     }
 }

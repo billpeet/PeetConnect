@@ -1,7 +1,7 @@
 # PeetConnect — Architecture and Plan
 
 Remote desktop (AnyDesk/RustDesk class), optimised for latency, UX and automation.
-Windows host + viewer first; Linux and Android later. MIT licensed, clean room.
+Windows first, then Linux (M10); Android later. MIT licensed, clean room.
 
 ## Decisions (2026-11-12)
 
@@ -49,7 +49,7 @@ crates/
   peet-transport  QUIC session over quinn. Stream roles: control, video[n], input, clipboard,
                   file, audio(reserved).
   peet-capture    trait Capturer { monitors(), next_frame() -> Frame{texture|cpu, dirty, cursor} }
-                  windows: DXGI Desktop Duplication; GDI fallback. linux/android later.
+                  windows: DXGI Desktop Duplication; GDI fallback. linux: KWin screencasts via PipeWire.
   peet-codec      trait Encoder / Decoder. windows: Media Foundation H.264 HW. openh264 fallback.
                   PNG/zstd lossless for stills.
   peet-input      trait InputInjector. windows: SendInput, layout/modifier handling, DPI mapping.
@@ -1376,7 +1376,76 @@ Clean-up when M9 lands: remove the `peet-relay-spike` folder on futura (the stac
 and the "PeetConnect iroh spike" firewall rule on FUTURA-GPC. Revoke the development token if it
 is no longer wanted.
 
-**Later.** Audio, multi-viewer, HEVC/AV1, Linux host (PipeWire), Android viewer.
+### M10: Linux on KDE Plasma (2026-12-29)
+
+Host, viewer and tray on Plasma 6 under Wayland, installed with `cargo xtask install-linux`.
+
+**Decisions**
+
+- **KWin's protocols, not the desktop portal.** The portal asks the person at the screen for
+  consent, which an unattended host cannot have, and it streams what that person picked. KWin's
+  `zkde_screencast`, `fake_input` and `plasma_window_management` (what Plasma's RDP server uses)
+  need at most a desktop entry asking for them. The cost: other desktops are not supported, and the
+  host says so.
+- **Frames are copied through memory.** PipeWire hands over shared-memory frames, swscale converts them to
+  NV12, and FFmpeg encodes them (`h264_nvenc`, then `h264_vaapi` on each GPU, then `libx264`).
+  Zero-copy DMA-BUF is the obvious next step if the host's CPU use matters.
+- **The viewer draws in its own subsurface** below GPUI's window, with its own EGL context, for
+  the reason M2 gives on Windows: GPUI has no element for video.
+- **A systemd user service**, not a system one. It has the session it shares, but none before
+  someone signs in.
+- **C shims for PipeWire and FFmpeg** (`cc` and `pkg-config`) instead of the bindgen crates, which
+  need libclang and break with each FFmpeg release.
+
+**KWin's habits worth knowing**
+
+- It announces a pointer to programs only while a pointer device exists, so a computer without a
+  mouse drops the first click. The host keeps one fake device plugged in.
+- It ignores clipboard writes that carry an old input serial, which is what GPUI sends. The viewer
+  uses the data-control protocol on a connection of its own.
+- A window's stream includes its title bar and its popups.
+- Waking real monitors takes them away for about a second. Capture waits for them to come back.
+- It resizes a virtual display, such as a headless session's, to the size its viewer prefers, and
+  keeps a stream at the size it began with. Capture asks for the display's own size and starts
+  again when that changes.
+- GPUI 0.2.2 announces its size in device pixels when resized by the program, so on a scaled
+  display the frame came out too large. It also puts the old size back on the frame when the
+  compositor's first message arrives just after the resize. `resize_viewer` works around both.
+
+**NVIDIA's habits**
+
+- A thread in the driver wakes every ten seconds and uses the encoder the process opened first,
+  even if it was closed, which crashes the process when another is open. `peet-codec` opens a tiny
+  encoder first and closes it last (`linux/nvenc.rs`). An ignored test reproduces the crash.
+- The driver's exit handlers never return while an encoder is open, so the host ends with `_exit`.
+
+**Tested against Windows 11** over Tailscale, each viewer and CLI on the other system's host:
+video, pointer, keys, Unicode text and window screenshots both ways; single-window mode with a
+Linux viewer on a Windows host; the clipboard with the Windows CLI on a Linux host.
+
+Clipboard sync works both ways with either viewer and between two Linux desktops. Fast full-screen
+motion at 60 fps and 12 Mbit/s, one minute in all: Linux to Linux (1600x900) and Linux to Windows
+(1920x1080) hold 60 fps with at most 45 ms between pictures. `RUST_LOG=peet_viewer=debug` logs the
+frame rate and the longest gap every second. A Windows window to Linux ran at 58 fps because WGC's
+minimum interval was exactly 1/60 s, which drops pictures that come a little early; asking for a
+tenth less gives 59.6.
+
+**Input takes turns.** Every session injects from its own thread, and the Windows host types only
+about 33 characters a second, so `peet type` followed at once by `peet key` came out interleaved.
+Buttons, keys, text and focus changes now go in the order they arrived at the host, across all
+sessions (`peet-host/src/turns.rs`). Plain pointer moves do not wait. `peet type` still returns
+before the host has finished typing.
+
+**Layout changes.** Each session compares the monitor list four times a second
+(`peet-host/src/layout.rs`) and sends `MonitorsChanged` once a new layout has held for 0.4 s, or
+5 s if a monitor is missing, because displays that wake up drop out for a moment. Monitors keep
+their IDs for the session. The host starts a stream again when its monitor moved (on Windows also
+when it changed size) and stops it when the monitor is gone; the viewer asks for what it needs
+instead. Tested on Linux with a resize, an unplugged display and its return. On Windows only the
+unit tests cover it, because the one test PC was in use.
+
+**Later.** Audio, multi-viewer, HEVC/AV1, Android viewer, DMA-BUF capture on Linux, other Wayland
+desktops through the portal.
 
 ## Known hard parts
 

@@ -13,13 +13,17 @@ Fast, lightweight remote desktop built for Tailscale. Rust end to end, MIT licen
   connect by ID from anywhere, directly through NAT when they can and through the broker's relay
   when they cannot, still encrypted end to end. A new device pairs over Tailscale once, with the
   host's password, or by someone at the host clicking Accept.
-- **Low latency.** DXGI capture, hardware H.264 (Media Foundation), QUIC transport, DXVA decode
-  straight into a DirectComposition surface. Several monitors at once, laid out as on the host.
+- **Low latency.** Hardware H.264 both ways over QUIC, with the video drawn by the compositor
+  rather than the UI: DXGI capture, Media Foundation and DirectComposition on Windows; PipeWire,
+  NVENC or VA-API and a Wayland subsurface on Linux. Several monitors at once, laid out as on the
+  host.
 - **Agent-friendly.** A headless CLI and an MCP server let an LLM agent see and drive a machine
   without a window.
-- **Unattended.** Runs as a console app or as a Windows service that follows the active session.
+- **Unattended.** Runs as a console app, as a Windows service that follows the active session, or
+  as a systemd user service on Linux.
 
-Status: early development, Windows host and viewer. Clean-room, no AnyDesk or RustDesk code.
+Status: early development. Host, viewer and tray for Windows and for Linux with KDE Plasma on
+Wayland (see [Linux](#linux)). Clean-room, no AnyDesk or RustDesk code.
 See [docs/PLAN.md](docs/PLAN.md) for architecture, decisions and milestones.
 
 ## Layout
@@ -28,22 +32,23 @@ See [docs/PLAN.md](docs/PLAN.md) for architecture, decisions and milestones.
 |---|---|
 | `crates/peet-proto` | Wire protocol types and framing. No platform code. |
 | `crates/peet-tailscale` | Client for the local tailscaled API: peer discovery and `whois` identity. |
-| `crates/peet-capture` | Screen capture: DXGI Desktop Duplication with GDI fallback (Windows). |
+| `crates/peet-capture` | Screen capture: DXGI Desktop Duplication with GDI fallback (Windows), KWin screencasts through PipeWire (Linux). |
 | `crates/peet-transport` | QUIC over two stacks: quinn on the tailnet, iroh off it (NAT traversal and relay). Device keys, TLS from them, the broker directory client, the SPAKE2 password exchange, tagged framed streams. |
 | `crates/peet-core` | Client core: choosing a path (Tailscale or broker), connect, handshake and pairing, control, video events, screenshots; `client.toml` and the known hosts. Shared by viewer, CLI and MCP. |
 | `crates/peet-broker-api` | The broker's directory API: wire types, nine-digit host IDs, request signing. |
 | `crates/peet-update` | The signed update check and installer launch the tray and `peet update` use. |
-| `crates/peet-codec` | H.264 encode (Media Foundation hardware/software; openh264 behind an off-by-default feature for benchmarks) and decode (Media Foundation + DXVA), GPU colour conversion. |
-| `crates/peet-control` | Local control API of a running host: JSON lines over the `\\.\pipe\peetconnect-host` named pipe (status, sessions, notices; disconnect, pause, shutdown). |
-| `crates/peet-input` | Synthesises mouse and keyboard input with `SendInput`; layout-independent key table. |
+| `crates/peet-codec` | H.264 encode (Media Foundation hardware/software; openh264 behind an off-by-default feature for benchmarks) and decode (Media Foundation + DXVA), GPU colour conversion. On Linux both through FFmpeg: NVENC, VA-API or x264, and CUDA, VA-API or the CPU. |
+| `crates/peet-control` | Local control API of a running host: JSON lines over the `\\.\pipe\peetconnect-host` named pipe, or `$XDG_RUNTIME_DIR/peetconnect/host.sock` on Linux (status, sessions, notices; disconnect, pause, shutdown). |
+| `crates/peet-input` | Synthesises mouse and keyboard input with `SendInput`, or KWin's fake input on Linux; layout-independent key table. |
+| `crates/peet-wayland` | The Linux host's connection to KWin: outputs, windows, screencasts, input, clipboard. |
 | `bins/peet` | Command line, and the `mcp` subcommand: an MCP server exposing hosts as agent tools. |
 | `bins/peet-bench` | Capture and encode benchmarks. |
 | `bins/peet-broker` | The broker: iroh relay plus directory, one Linux process in a Docker image. See [its README](bins/peet-broker/README.md). |
-| `bins/peet-host` | Host: serves monitors to authorised tailnet viewers; injects input; runs as a console process or a LocalSystem service. |
-| `bins/peet-tray` | Notification-area app for the host: status icon, connected viewers, connect/disconnect notifications, disconnect, pause, start/stop host, start with Windows. |
+| `bins/peet-host` | Host: serves monitors to authorised tailnet viewers; injects input; runs as a console process, a LocalSystem service or a systemd user service. |
+| `bins/peet-tray` | Notification-area (system tray) app for the host: status icon, connected viewers, connect/disconnect notifications, disconnect, pause, start/stop host, start with Windows. |
 | `bins/peet-viewer` | GPUI viewer: home screen with tailnet devices, favourites and recents; `--connect <host>` for a direct session; `--loopback` test rig. |
 | `crates/peet-winres` | Build-script helper: embeds the app icon and version info in the Windows executables. |
-| `xtask` | Repository chores; `cargo xtask icons` regenerates `assets/peetconnect.ico` and `assets/icon-256.png` from the SVGs. |
+| `xtask` | Repository chores; `cargo xtask icons` regenerates `assets/peetconnect.ico` and `assets/icon-256.png` from the SVGs; `cargo xtask install-linux` installs on a Linux desktop. |
 
 ## Try it
 
@@ -222,6 +227,48 @@ elevated and `sc start PeetConnect`.
 The service path is implemented but unverified: the development machine has no administrator
 rights to install a service, and the secure-desktop and session-switch behaviour needs a locked
 machine to exercise. The interactive host (`--console`, the default) is the tested mode.
+
+### Linux
+
+The host, viewer and tray run on KDE Plasma 6 under Wayland. The host uses KWin's own protocols,
+because they let it share the screen with nobody there to click a consent prompt; on another
+desktop it says so and stops. The viewer needs any Wayland compositor with `wp_viewporter`, though it
+has only been tried on KWin. The command line (`peet`) runs anywhere.
+
+Install for yourself, without root, into `~/.local`:
+
+```
+cargo xtask install-linux      # builds, then installs programs, menu entries and icons
+cargo xtask uninstall-linux    # removes them; settings and pairings stay
+```
+
+or build an Arch package with `makepkg -si` in `packaging/linux`. Building needs PipeWire, FFmpeg
+(6.0 or later), Wayland, EGL and xkbcommon with their development files; the list for Debian and
+Ubuntu is in `.github/workflows/ci.yml`.
+
+Install the host rather than running it from `target/`: earlier Plasma 6 releases give screen
+capture and input only to a program whose installed `.desktop` file asks for them, matched by path.
+Plasma 6.8.4, which this was developed on, does not check.
+
+To share the computer, install the host as a service of your own:
+
+```
+peet-host --install --allow-user you@example.com    # runs now and whenever you sign in
+peet-host --uninstall
+```
+
+It keeps serving while the screen is locked, so you can unlock it from the viewer. It cannot show
+the sign-in screen: after a restart someone has to sign in first (or turn on automatic sign-in).
+The settings are in `~/.config/PeetConnect/host.toml` and the log is
+`journalctl --user -u peetconnect-host`.
+
+The tray has the same menu as on Windows, and a left click opens the viewer. A device asking to be
+let in appears as a notification with Accept, Always allow and Deny, and in the tray's menu. If the
+service is not installed, the tray starts the host itself.
+
+Differences from Windows: no self-update (reinstall, or use your package manager), no
+`--loopback`, and wherever this page says `%APPDATA%\PeetConnect` and `%LOCALAPPDATA%\PeetConnect`,
+read `~/.config/PeetConnect` and `~/.local/share/PeetConnect`.
 
 ## Development
 

@@ -1,6 +1,6 @@
 [package]
 name = "peet-input"
-description = "Synthesises mouse and keyboard input on the host via SendInput"
+description = "Synthesises mouse and keyboard input on the host (SendInput on Windows, KWin on Linux)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,9 @@ rust-version.workspace = true
 [dependencies]
 peet-proto.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+peet-wayland.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]

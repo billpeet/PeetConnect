@@ -20,6 +20,7 @@ peet-proto = { path = "crates/peet-proto" }
 peet-tailscale = { path = "crates/peet-tailscale" }
 peet-transport = { path = "crates/peet-transport" }
 peet-update = { path = "crates/peet-update" }
+peet-wayland = { path = "crates/peet-wayland" }
 peet-winres = { path = "crates/peet-winres" }
 
 anyhow = "1.0"

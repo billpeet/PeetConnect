@@ -210,6 +210,22 @@ is an OV certificate with cloud signing (SSL.com eSigner or Certum), roughly A$3
    Tested by releasing a `v0.2.1` and watching both install types pick it up.
 6. **Signing:** apply to SignPath once the release pipeline exists, then add the two signing steps.
 
+## Linux
+
+`cargo xtask install-linux` (`xtask/src/linux.rs`) installs the four programs, three desktop
+entries and the icons under `~/.local`, or under `--prefix`; `--destdir` stages them for a
+package. `packaging/linux/PKGBUILD` is such a package for Arch, built from the checkout.
+
+- The desktop entries carry permissions: earlier Plasma 6 releases match a program to an entry by
+  the path in `Exec` and grant the interfaces in `X-KDE-Wayland-Interfaces`. Each install writes the
+  entry with its own path, so do not move the binaries afterwards. KWin 6.8.4 does not check (seen
+  by running an uninstalled host, and its files no longer contain the key), so the entries are
+  untested on a Plasma that does.
+- The host's service is the user's own (`~/.config/systemd/user/peetconnect-host.service`),
+  written by `peet-host --install`. A system service would have no desktop to share.
+- No release binaries and no self-update: a binary is tied to one FFmpeg major version, which
+  differs between distributions. `peet update` says how to update instead.
+
 ## Risks and open questions
 
 - **H.264 licensing (decided 2026-11-13):** releases use only Media Foundation encoders and
@@ -217,8 +233,9 @@ is an OV certificate with cloud signing (SSL.com eSigner or Certum), roughly A$3
   covered by Cisco's patent licence (which covers only Cisco's prebuilt binary), is behind the
   off-by-default `peet-codec` feature `openh264`, which only `peet-bench` enables. The host never
   used it (it creates Media Foundation encoders directly), so earlier builds did not contain it
-  either. Windows N editions need the Media Feature Pack, as the host's error says. A future
-  Linux host would load Cisco's DLL at runtime (`openh264` crate `libloading`) under their terms.
+  either. Windows N editions need the Media Feature Pack, as the host's error says. On
+  Linux everything goes through the distribution's own FFmpeg, linked dynamically and never
+  bundled.
 - **Antivirus:** remote-access tools are often flagged as potentially unwanted ("RemoteAdmin"),
   and unsigned ones more so. Submit each release to Microsoft's false-positive portal until
   signing is in place.

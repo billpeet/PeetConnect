@@ -82,5 +82,9 @@ fn dirs_local() -> std::path::PathBuf {
 
 #[cfg(not(windows))]
 pub fn run(_check_only: bool, _json: bool) -> Result<()> {
-    anyhow::bail!("updates are only available for the Windows installer")
+    anyhow::bail!(
+        "PeetConnect only updates itself on Windows. Here, update it the way you installed it: \
+         with your package manager, or by pulling the source and running `cargo xtask \
+         install-linux`. Releases: https://github.com/billpeet/peetconnect/releases"
+    )
 }

@@ -39,6 +39,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::access::{self, Prompts};
 use crate::host;
 use crate::link::{self, Shared};
+use crate::text::{
+    duration, heading, key_fingerprint, notice_text, now_unix_ms, shorten, state_line, tooltip,
+    ways_to_pair, VERSION,
+};
 use crate::update;
 
 /// Notification-area callback message.
@@ -46,7 +50,6 @@ const WM_APP_TRAY: u32 = WM_APP + 1;
 /// The link thread changed [`Shared`].
 const WM_APP_UPDATE: u32 = WM_APP + 2;
 const TRAY_ID: u32 = 1;
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const TIMER_AUTOSTART: usize = 1;
 const TIMER_RETRY_UPDATE: usize = 2;
@@ -596,39 +599,17 @@ impl App {
         self.menu_paired.clear();
         match &status {
             None => {
-                item(
-                    MF_STRING | MF_GRAYED,
-                    0,
-                    &format!("PeetConnect {VERSION}: host not running"),
-                )?;
+                item(MF_STRING | MF_GRAYED, 0, &heading(None))?;
             }
             Some(s) => {
-                let service = if s.mode == HostMode::ServiceWorker {
-                    " (service)"
-                } else {
-                    ""
-                };
-                // The host is normally the same version; say so when it is not.
-                let host_version = if s.version == VERSION {
-                    String::new()
-                } else {
-                    format!(", host {}", s.version)
-                };
-                item(
-                    MF_STRING | MF_GRAYED,
-                    0,
-                    &format!("PeetConnect {VERSION}: {}{service}{host_version}", s.name),
-                )?;
+                item(MF_STRING | MF_GRAYED, 0, &heading(Some(s)))?;
                 item(MF_STRING | MF_GRAYED, 0, &state_line(s))?;
                 if let Some(broker) = &s.broker {
                     item(MF_STRING | MF_GRAYED, 0, &shorten(&broker.summary()))?;
                     if let Some(id) = broker.host_id {
                         item(MF_STRING, CMD_COPY_ID, &format!("Copy host ID {id}"))?;
                     }
-                    // A viewer reaching this host by ID for the first time shows this, so the
-                    // person there can check they reached the right computer.
-                    if let Some(key) = s.host_key.as_deref().filter(|k| k.len() >= 12) {
-                        let fingerprint = format!("{} {} {}", &key[..4], &key[4..8], &key[8..12]);
+                    if let Some(fingerprint) = key_fingerprint(s) {
                         item(MF_STRING | MF_GRAYED, 0, &format!("Host key {fingerprint}"))?;
                     }
                     let paired = self.paired_menu(s)?;
@@ -747,13 +728,7 @@ impl App {
             // SAFETY: `wide` outlives the call; the menu copies the text.
             unsafe { AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr())) }
         };
-        let ways = match (s.password_set, s.accept_prompt) {
-            (true, true) => "New devices pair with the password or at the accept prompt",
-            (true, false) => "New devices pair with the password",
-            (false, true) => "New devices pair at the accept prompt",
-            (false, false) => "New devices pair only over Tailscale",
-        };
-        item(MF_STRING | MF_GRAYED, 0, ways)?;
+        item(MF_STRING | MF_GRAYED, 0, ways_to_pair(s))?;
         // SAFETY: as above.
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }?;
         if s.paired.is_empty() {
@@ -902,18 +877,6 @@ impl App {
     }
 }
 
-fn state_line(s: &HostStatus) -> String {
-    let port = s.listen.rsplit(':').next().unwrap_or(&s.listen);
-    if !s.admits_anyone {
-        "Nobody is allowed to connect: open the configuration".to_string()
-    } else if s.paused {
-        "Paused: new viewers are turned away".to_string()
-    } else {
-        let pin = if s.pin_required { ", PIN required" } else { "" };
-        format!("Accepting viewers on port {port}{pin}")
-    }
-}
-
 /// The updater's state as a menu line, when there is something to say.
 fn update_line(status: &Status) -> Option<String> {
     match status {
@@ -937,77 +900,6 @@ fn update_line(status: &Status) -> Option<String> {
         Status::Installing { version } => Some(format!("Installing PeetConnect {version}…")),
         Status::Failed { message, .. } => Some(shorten(&format!("Update failed: {message}"))),
     }
-}
-
-/// Cuts a menu line to 80 characters.
-fn shorten(line: &str) -> String {
-    if line.chars().count() > 80 {
-        line.chars().take(79).collect::<String>() + "…"
-    } else {
-        line.to_string()
-    }
-}
-
-fn tooltip(s: &HostStatus) -> String {
-    let detail = match s.sessions.as_slice() {
-        [] if !s.admits_anyone => "Nobody is allowed to connect".to_string(),
-        [] if s.paused => "Paused".to_string(),
-        [] => "No viewers".to_string(),
-        [one] => format!("Viewed by {}", one.describe()),
-        many => format!("{} viewers connected", many.len()),
-    };
-    match s.broker.as_ref().and_then(|b| b.host_id) {
-        Some(id) => format!("PeetConnect: {}\nID {id}\n{detail}", s.name),
-        None => format!("PeetConnect: {}\n{detail}", s.name),
-    }
-}
-
-/// Title and body for a batch of notices, or `None` when there is nothing to say.
-fn notice_text(notices: &[Notice]) -> Option<(String, String)> {
-    let line = |notice: &Notice| match notice {
-        Notice::Connected { session } => (
-            "Viewer connected",
-            format!("{} is viewing this computer", session.describe()),
-        ),
-        Notice::Disconnected { session, reason } => (
-            "Viewer disconnected",
-            format!("{} left ({reason})", session.describe()),
-        ),
-        Notice::Rejected { who, reason } => ("Connection refused", format!("{who}: {reason}")),
-        // Shown as dialogs, never queued here.
-        Notice::AccessRequest { name, .. } => {
-            ("Connection request", format!("{name} asks to connect"))
-        }
-        Notice::AccessRequestEnded { .. } => ("Connection request", String::new()),
-    };
-    match notices {
-        [] => None,
-        [one] => {
-            let (title, text) = line(one);
-            Some((title.to_string(), text))
-        }
-        many => Some((
-            "PeetConnect".to_string(),
-            many.iter()
-                .map(|n| line(n).1)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )),
-    }
-}
-
-fn duration(minutes: u64) -> String {
-    match minutes {
-        0 => "just now".to_string(),
-        m if m < 60 => format!("{m} min"),
-        m => format!("{} h {} min", m / 60, m % 60),
-    }
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1035,18 +927,6 @@ fn copy_wide(buf: &mut [u16], text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peet_control::SessionInfo;
-
-    fn session(user: Option<&str>) -> SessionInfo {
-        SessionInfo {
-            id: 1,
-            node: "laptop".into(),
-            user: user.map(Into::into),
-            remote: String::new(),
-            started_unix_ms: 0,
-            device_key: None,
-        }
-    }
 
     #[test]
     fn copy_wide_truncates_with_ellipsis() {
@@ -1056,43 +936,5 @@ mod tests {
         assert_eq!(buf[5], 0);
         copy_wide(&mut buf, "ab");
         assert_eq!(&buf[..3], &[u16::from(b'a'), u16::from(b'b'), 0]);
-    }
-
-    #[test]
-    fn notices_read_naturally() {
-        let one = [Notice::Connected {
-            session: session(Some("a@b.c")),
-        }];
-        assert_eq!(
-            notice_text(&one),
-            Some((
-                "Viewer connected".into(),
-                "a@b.c on laptop is viewing this computer".into()
-            ))
-        );
-        let two = [
-            Notice::Rejected {
-                who: "100.64.0.9".into(),
-                reason: "not allowed".into(),
-            },
-            Notice::Disconnected {
-                session: session(None),
-                reason: "viewer disconnected".into(),
-            },
-        ];
-        let (title, text) = notice_text(&two).unwrap();
-        assert_eq!(title, "PeetConnect");
-        assert_eq!(
-            text,
-            "100.64.0.9: not allowed\nlaptop left (viewer disconnected)"
-        );
-        assert!(notice_text(&[]).is_none());
-    }
-
-    #[test]
-    fn durations() {
-        assert_eq!(duration(0), "just now");
-        assert_eq!(duration(12), "12 min");
-        assert_eq!(duration(125), "2 h 5 min");
     }
 }

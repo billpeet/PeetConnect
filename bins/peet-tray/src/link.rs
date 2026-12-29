@@ -21,10 +21,13 @@ pub struct Shared {
     /// Access requests and their ends, not yet handled by the UI thread.
     pub access: Vec<Notice>,
     /// The updater's state (written by the updater thread).
+    #[cfg(windows)]
     pub update: peet_update::Status,
     /// Updater notifications not yet shown: title and text.
+    #[cfg(windows)]
     pub update_notices: Vec<(String, String)>,
     /// Set by the updater when the tray should quit for an install.
+    #[cfg(windows)]
     pub quit: bool,
 }
 
@@ -71,7 +74,7 @@ async fn run(
 }
 
 async fn session(
-    pipe: tokio::net::windows::named_pipe::NamedPipeClient,
+    pipe: peet_control::ClientStream,
     shared: &Mutex<Shared>,
     wake: &impl Fn(),
     requests: &mut mpsc::UnboundedReceiver<Request>,

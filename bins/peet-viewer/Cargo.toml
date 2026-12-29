@@ -13,23 +13,35 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# Windows-only: the binary is a stub elsewhere and these would be dead weight.
-[target.'cfg(windows)'.dependencies]
+# The binary is a stub on other platforms and these would be dead weight.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 dirs.workspace = true
+gpui = "0.2.2"
 image.workspace = true
-peet-capture.workspace = true
 peet-codec.workspace = true
 peet-core.workspace = true
 peet-input.workspace = true
 peet-proto.workspace = true
 peet-tailscale.workspace = true
+raw-window-handle = "0.6"
 serde.workspace = true
+smallvec = "1"
 tokio.workspace = true
 toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+peet-capture.workspace = true
 windows.workspace = true
-gpui = "0.2.2"
-raw-window-handle = "0.6"
-smallvec = "1"
+
+# The video surface under the window. The same Wayland library GPUI uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+glow = "0.16"
+khronos-egl = { version = "6", features = ["static"] }
+peet-wayland.workspace = true
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 [build-dependencies]
 peet-winres.workspace = true

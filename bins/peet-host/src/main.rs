@@ -3,8 +3,12 @@
 //! Runs in the foreground (`--console`, also what the tray starts) or as a Windows service that
 //! launches a per-session worker. Either way the serving process exposes the local control
 //! pipe (`peet-control`) that `peet-tray` watches.
+//!
+//! On Linux it runs inside the desktop session, by hand or as a systemd user service
+//! (`--install`), and needs KWin (Plasma) as the compositor.
 
-// On other platforms the binary is a stub, so nothing below main is reachable.
+// Some settings only matter to the Windows service, and on platforms other than Windows and
+// Linux the binary is a stub.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::net::IpAddr;
@@ -20,8 +24,8 @@ mod paired;
 #[command(name = "peet-host", version, about = "PeetConnect host")]
 #[allow(clippy::struct_excessive_bools)] // a CLI naturally has many on/off flags
 pub struct Cli {
-    /// Configuration file (default: %APPDATA%\PeetConnect\host.toml; for the service,
-    /// %ProgramData%\PeetConnect\host.toml).
+    /// Configuration file (default: %APPDATA%\PeetConnect\host.toml; for the Windows service,
+    /// %ProgramData%\PeetConnect\host.toml; on Linux, ~/.config/PeetConnect/host.toml).
     #[arg(long)]
     config: Option<PathBuf>,
     /// Address to listen on. Default: all interfaces; non-tailnet peers are rejected anyway.
@@ -70,17 +74,19 @@ pub struct Cli {
     /// Bitrate cap in kbit/s; viewers may ask for less.
     #[arg(long)]
     bitrate_kbps: Option<u32>,
-    /// Capture backend: auto, dxgi, wgc or gdi.
+    /// Capture backend (Windows only): auto, dxgi, wgc or gdi.
     #[arg(long)]
     capture: Option<String>,
     /// Run in the foreground attached to this console.
     #[arg(long)]
     console: bool,
-    /// Install the Windows service (requires an elevated prompt). Settings given as flags are
-    /// written to %ProgramData%\PeetConnect\host.toml when that file does not exist yet.
+    /// Install the Windows service (requires an elevated prompt), or on Linux a systemd user
+    /// service that starts with the desktop session. Settings given as flags are written to the
+    /// configuration file (on Windows %ProgramData%\PeetConnect\host.toml) when it does not
+    /// exist yet.
     #[arg(long)]
     install: bool,
-    /// Remove the Windows service (requires an elevated prompt).
+    /// Remove that service (on Windows, requires an elevated prompt).
     #[arg(long)]
     uninstall: bool,
     /// Run as the Windows service. Only valid when launched by the Service Control Manager.
@@ -129,7 +135,8 @@ fn main() -> anyhow::Result<()> {
         return password_command(cli.set_password, &path, cli.for_service);
     }
     // The service and its worker have no console: they log to %ProgramData%\PeetConnect\logs.
-    let machine = cli.service || cli.session_worker || cli.install;
+    // On Linux it runs as the user, with the user's files.
+    let machine = cfg!(windows) && (cli.service || cli.session_worker || cli.install);
     init_logging(&cli);
     let (file, path) = config::load(cli.config.as_deref(), machine)?;
     if let Some(path) = &path {
@@ -150,10 +157,24 @@ fn main() -> anyhow::Result<()> {
         }
         host::run(config, config_path, machine)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if cli.install {
+            return linux::service::install(&cli);
+        }
+        if cli.uninstall {
+            return linux::service::uninstall();
+        }
+        anyhow::ensure!(
+            !cli.service && !cli.session_worker,
+            "--service and --session-worker are for Windows; see --install"
+        );
+        linux::end(host::run(config, config_path, machine))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (config, config_path);
-        anyhow::bail!("peet-host currently supports Windows only")
+        anyhow::bail!("peet-host supports Windows and Linux only")
     }
 }
 
@@ -264,9 +285,34 @@ mod console {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod console {
-    /// No echo control off Windows: input is read as a line.
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions, Termios};
+
+    /// Turns off terminal echo until dropped. `None` when standard input is not a terminal.
+    pub struct EchoOff(Termios);
+
+    impl EchoOff {
+        pub fn new() -> Option<Self> {
+            let input = std::io::stdin();
+            let before = tcgetattr(&input).ok()?;
+            let mut quiet = before.clone();
+            quiet.local_modes.remove(LocalModes::ECHO);
+            tcsetattr(&input, OptionalActions::Now, &quiet).ok()?;
+            Some(Self(before))
+        }
+    }
+
+    impl Drop for EchoOff {
+        fn drop(&mut self) {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &self.0);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod console {
+    /// No echo control here: input is read as a line.
     pub struct EchoOff;
 
     impl EchoOff {
@@ -313,18 +359,31 @@ fn init_logging(cli: &Cli) {
     let _ = cli;
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        // Colour codes only where a person is looking, not in the journal or a file.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
         .init();
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod auth;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod broker;
+#[cfg(any(windows, target_os = "linux"))]
+mod control;
+#[cfg(any(windows, target_os = "linux"))]
+mod layout;
+#[cfg(any(windows, target_os = "linux"))]
+mod screenshot;
+#[cfg(any(windows, target_os = "linux"))]
+mod session;
+#[cfg(any(windows, target_os = "linux"))]
+mod stream;
+#[cfg(any(windows, target_os = "linux"))]
+mod turns;
+
 #[cfg(windows)]
 mod clipboard;
-#[cfg(windows)]
-mod control;
 #[cfg(windows)]
 mod crop;
 #[cfg(windows)]
@@ -334,19 +393,18 @@ mod display;
 #[cfg(windows)]
 mod machine;
 #[cfg(windows)]
-mod screenshot;
-#[cfg(windows)]
 mod service;
-#[cfg(windows)]
-mod session;
-#[cfg(windows)]
-mod stream;
 #[cfg(windows)]
 mod update;
 #[cfg(windows)]
 mod window;
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{clipboard, desktop, display, window};
+
+#[cfg(any(windows, target_os = "linux"))]
 mod host {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
@@ -356,9 +414,6 @@ mod host {
     use anyhow::{Context, Result};
     use peet_tailscale::LocalApi;
     use peet_transport::{BrokerEndpoint, Connection, DeviceKey};
-    use windows::Win32::UI::HiDpi::{
-        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    };
 
     use crate::auth::Authoriser;
     use crate::broker;
@@ -368,10 +423,28 @@ mod host {
     use crate::session::{self, HostState};
 
     pub fn run(config: HostConfig, config_path: Option<PathBuf>, machine: bool) -> Result<()> {
-        // Monitor bounds must be physical pixels, not scaled by our own DPI virtualisation.
-        // SAFETY: plain Win32 call with a constant argument.
-        let _ =
-            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::HiDpi::{
+                SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            };
+            // Monitor bounds must be physical pixels, not scaled by our own DPI virtualisation.
+            // SAFETY: plain Win32 call with a constant argument.
+            let _ = unsafe {
+                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+        }
+        // Say what is missing now rather than when the first viewer connects. Not fatal: the
+        // compositor may still be starting, and each session connects to it afresh.
+        #[cfg(target_os = "linux")]
+        match peet_capture::linux::peet_wayland::Desktop::get() {
+            Ok(desktop) => {
+                if let Err(err) = desktop.ready().and_then(|()| desktop.keep_input_present()) {
+                    tracing::error!("viewers cannot use this desktop: {err}");
+                }
+            }
+            Err(err) => tracing::error!("viewers cannot use this desktop: {err}"),
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -388,6 +461,7 @@ mod host {
             let path = peet_transport::identity::host_key_path(machine)
                 .context("no folder for the host key")?;
             let (key, created) = DeviceKey::load_or_create(&path)?;
+            #[cfg(windows)]
             if machine {
                 crate::machine::secure_config(&path)?;
             }
@@ -456,12 +530,14 @@ mod host {
         let broker = off_tailnet.as_ref().and_then(|o| o.endpoint.clone());
 
         let listen = endpoint.local_addr()?.to_string();
+        let paired_path = config_path
+            .as_ref()
+            .map(|p| p.with_file_name("paired.toml"));
+        #[cfg(windows)]
         let paired_path = if machine {
             Some(crate::machine::paired_path())
         } else {
-            config_path
-                .as_ref()
-                .map(|p| p.with_file_name("paired.toml"))
+            paired_path
         };
         let paired = PairedStore::load(paired_path, machine);
         let state = Arc::new(HostState {
@@ -490,7 +566,7 @@ mod host {
                         }
                     });
                 }
-                _ = tokio::signal::ctrl_c() => {
+                () = stop_signal() => {
                     tracing::info!("shutting down");
                     break;
                 }
@@ -511,6 +587,22 @@ mod host {
         }
         endpoint.wait_idle().await;
         Ok(())
+    }
+
+    /// Ctrl+C, or a request to terminate (how systemd stops a service).
+    async fn stop_signal() {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+                return;
+            }
+        }
+        let _ = tokio::signal::ctrl_c().await;
     }
 
     /// The iroh endpoint and the broker registration, from startup until the tasks that keep

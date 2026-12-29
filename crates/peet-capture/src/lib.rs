@@ -1,21 +1,31 @@
 //! Screen capture.
 //!
 //! The platform-neutral types live here. The Windows backend ([`windows`]) uses DXGI Desktop
-//! Duplication and keeps frames on the GPU so the encoder can consume them without a copy.
-//! Linux and Android backends will plug in behind the same types later.
+//! Duplication and keeps frames on the GPU so the encoder can consume them without a copy. The
+//! Linux backend ([`linux`]) takes PipeWire streams from the KWin compositor. An Android backend
+//! can plug in behind the same types later.
 
 use std::time::Instant;
 
 use peet_proto::{MonitorId, MonitorInfo, Rect, WindowId, WindowInfo};
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
 pub mod windows;
+
+/// This platform's backend, for the calls every backend has: `enumerate_monitors`,
+/// `enumerate_windows` and `describe_window`.
+#[cfg(target_os = "linux")]
+pub use linux as platform;
+#[cfg(windows)]
+pub use windows as platform;
 
 /// A monitor as seen by the capture backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorDesc {
     pub id: MonitorId,
-    /// Device name, e.g. `\\.\DISPLAY1`.
+    /// Device name, e.g. `\\.\DISPLAY1`, or the connector (`DP-3`) on Linux.
     pub name: String,
     /// Position and size in virtual desktop coordinates (already rotated).
     pub bounds: Rect,
@@ -46,7 +56,8 @@ impl MonitorDesc {
 /// A top-level window that can be captured on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowDesc {
-    /// Backend-specific handle; on Windows the `HWND` value. Valid until the window closes.
+    /// Backend-specific handle; on Windows the `HWND` value, on Linux part of KWin's UUID for
+    /// the window. Valid until the window closes.
     pub id: u64,
     pub title: String,
     /// Executable file name of the owning process, e.g. `T3 Code.exe`. Empty if unknown.

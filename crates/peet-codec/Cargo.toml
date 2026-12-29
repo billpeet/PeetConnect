@@ -1,6 +1,6 @@
 [package]
 name = "peet-codec"
-description = "Video encoders: Media Foundation H.264 (hardware/software), optional openh264"
+description = "H.264 encode and decode: Media Foundation on Windows, FFmpeg on Linux, optional openh264"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,6 +21,10 @@ tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+cc = "1"
+pkg-config = "0.3"
 
 [lints]
 workspace = true

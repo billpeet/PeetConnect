@@ -585,11 +585,11 @@ async fn tool_clipboard_set(args: &Value, sessions: &Arc<Sessions>) -> Result<Ve
 
 // ---- session cache ---------------------------------------------------------------------------
 
-/// One live, headless session plus a task that drains and discards host events so the control
-/// reader never stalls on a full event queue. The drain task owns the session guard, so the
+/// One live, headless session plus a task that drains host events so the control reader never
+/// stalls on a full event queue. Of those events only a new monitor layout is kept. The drain task owns the session guard, so the
 /// connection stays open until the task ends or is aborted (on `Live` drop).
 struct Live {
-    info: SessionInfo,
+    info: Arc<std::sync::Mutex<SessionInfo>>,
     control: Control,
     alive: Arc<AtomicBool>,
     drain: tokio::task::JoinHandle<()>,
@@ -623,13 +623,19 @@ impl HostSlot {
         let (info, control, mut events, guard) = session.split();
         let alive = Arc::new(AtomicBool::new(true));
         let flag = alive.clone();
+        let info = Arc::new(std::sync::Mutex::new(info));
+        let latest = info.clone();
         let drain = tokio::spawn(async move {
             // Hold the guard so the connection stays open for the slot's lifetime; it closes
             // when this task ends or is aborted.
             let _guard = guard;
             while let Some(event) = events.recv().await {
-                if matches!(event, Event::Closed(_) | Event::EndedByHost(_)) {
-                    break;
+                match event {
+                    Event::Closed(_) | Event::EndedByHost(_) => break,
+                    Event::MonitorsChanged(monitors) => {
+                        latest.lock().expect("session info poisoned").monitors = monitors;
+                    }
+                    _ => {}
                 }
             }
             flag.store(false, Ordering::Relaxed);
@@ -686,7 +692,8 @@ where
                 *live = Some(slot.connect().await?);
             }
             let l = live.as_ref().expect("just connected");
-            (l.control.clone(), l.info.clone())
+            let info = l.info.lock().expect("session info poisoned").clone();
+            (l.control.clone(), info)
         };
         match op(control, info).await {
             Ok(value) => return Ok(value),

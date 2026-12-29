@@ -1,16 +1,20 @@
 //! Video encoding.
 //!
-//! Two families of encoder:
+//! Encoders and decoders:
 //!
 //! * [`windows::MfH264Encoder`]: Media Foundation H.264, hardware (NVENC, AMF, Quick Sync via
 //!   their MFTs) or Microsoft's software MFT. Accepts GPU textures for a zero-copy path.
 //! * [`windows::MfH264Decoder`]: Media Foundation H.264 decoder with DXVA, producing NV12
 //!   D3D11 textures.
+//! * [`linux::FfmpegEncoder`] and [`linux::FfmpegDecoder`]: the same through the system's FFmpeg
+//!   (NVENC, VA-API, x264; NVDEC, VA-API, CPU).
 //! * `OpenH264Encoder` (feature `openh264`, off by default): Cisco's openh264 compiled from
 //!   source, pure CPU. Kept for benchmarks; release builds leave it out (see `Cargo.toml`).
 //!
 //! Output is Annex B H.264 (start-code delimited NAL units), one access unit per packet.
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod nv12;
 #[cfg(feature = "openh264")]
 mod openh264_enc;
@@ -93,7 +97,8 @@ pub trait VideoEncoder: Send {
 /// Which encoder to construct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncoderKind {
-    /// Hardware Media Foundation, then software Media Foundation, then openh264 when built in.
+    /// Windows: hardware Media Foundation, then software Media Foundation, then openh264 when
+    /// built in. Linux: NVENC, VA-API, then x264.
     #[default]
     Auto,
     MediaFoundationHardware,
@@ -151,7 +156,9 @@ pub fn create_encoder(
                  Media Feature Pack (Settings > Apps > Optional features)"
             )))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        EncoderKind::Auto => Ok(Box::new(linux::FfmpegEncoder::new(config, true)?)),
+        #[cfg(not(any(windows, target_os = "linux")))]
         EncoderKind::Auto => openh264(config),
         #[cfg(not(windows))]
         EncoderKind::MediaFoundationHardware | EncoderKind::MediaFoundationSoftware => Err(

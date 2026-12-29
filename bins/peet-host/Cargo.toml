@@ -25,16 +25,23 @@ toml_edit = "0.22"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# Windows-only: the binary is a stub elsewhere and these would be dead weight.
-[target.'cfg(windows)'.dependencies]
+# The binary is a stub on other platforms and these would be dead weight.
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+image.workspace = true
 peet-capture.workspace = true
-peet-input.workspace = true
 peet-codec.workspace = true
+peet-input.workspace = true
 peet-tailscale.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 peet-update.workspace = true
 serde_json.workspace = true
-image.workspace = true
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+# The session bus: KWin scripting, the screen locker, idle inhibition.
+zbus = "5"
 
 [build-dependencies]
 peet-winres.workspace = true
