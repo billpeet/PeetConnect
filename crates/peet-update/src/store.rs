@@ -2,7 +2,8 @@
 //!
 //! In a user's own copy that is `%LOCALAPPDATA%\PeetConnect` or `~/.local/share/PeetConnect`. In
 //! a copy for everyone on a Windows computer it is `%ProgramData%\PeetConnect`, which only
-//! administrators and the service can write to.
+//! administrators and the service can write to, and `updates/` is in the program's own folder: what
+//! is in there gets run as SYSTEM, and anybody could have made a folder in `%ProgramData%` first.
 //!
 //! | File | |
 //! | --- | --- |
@@ -51,6 +52,12 @@ pub struct Report {
     #[serde(default)]
     pub current: String,
     pub status: Status,
+    /// Whether the updater installs without asking, as it sees it.
+    #[serde(default)]
+    pub automatic: Option<bool>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub at: u64,
 }
 
 /// Something to do now.
@@ -77,12 +84,21 @@ pub struct Pending {
 /// How the last installation went.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
+    /// Of the attempt ([`crate::apply::start`]).
+    #[serde(default)]
+    pub id: String,
     pub from: String,
     pub to: String,
     /// Why it failed.
     pub error: Option<String>,
     /// It was installed, and did not work. The version before is back.
     pub went_back: bool,
+    /// Nothing was done: something was in use after all.
+    #[serde(default)]
+    pub postponed: bool,
+    /// How many times in a row this version could not be installed.
+    #[serde(default)]
+    pub failures: u32,
     /// Unix seconds.
     pub at: u64,
 }
@@ -91,20 +107,32 @@ pub struct Outcome {
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
+    staging: PathBuf,
+    /// For what this user was told.
+    told: PathBuf,
     scope: Scope,
 }
 
 impl Store {
     pub fn of(installation: &Installation) -> Self {
+        let dir = system::data_dir(installation.scope);
         Self {
-            dir: system::data_dir(installation.scope),
+            staging: match installation.scope {
+                Scope::User => dir.join("updates"),
+                Scope::Machine => installation.dir.join("updates"),
+            },
+            told: system::data_dir(Scope::User),
+            dir,
             scope: installation.scope,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn at(dir: &Path, scope: Scope) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            staging: dir.join("updates"),
+            told: dir.to_path_buf(),
             scope,
         }
     }
@@ -115,7 +143,19 @@ impl Store {
 
     /// Where downloads go.
     pub fn staging(&self) -> PathBuf {
-        self.dir.join("updates")
+        self.staging.clone()
+    }
+
+    /// Whether this program may install updates, which for a copy for everyone takes an
+    /// administrator.
+    pub fn can_install(&self) -> bool {
+        let probe = self
+            .staging
+            .join(format!("probe-{}.tmp", std::process::id()));
+        fs::create_dir_all(&self.staging)
+            .and_then(|()| fs::write(&probe, []))
+            .and_then(|()| fs::remove_file(&probe))
+            .is_ok()
     }
 
     pub fn settings(&self) -> Settings {
@@ -139,12 +179,14 @@ impl Store {
         read(&self.dir.join("update.json")).unwrap_or_default()
     }
 
-    pub fn set_report(&self, status: &Status) -> Result<()> {
+    pub fn set_report(&self, status: &Status, automatic: Option<bool>) -> Result<()> {
         write(
             &self.dir.join("update.json"),
             &Report {
                 current: VERSION.to_string(),
                 status: status.clone(),
+                automatic,
+                at: crate::now_unix(),
             },
         )
     }
@@ -223,11 +265,12 @@ impl Store {
     /// Notes this version as the one last run, and returns the version before it if that was
     /// another, so that a program can say once what it was updated from.
     pub fn take_upgrade(&self) -> Option<String> {
-        let path = self.dir.join("last-version");
+        // In a copy for everyone each user is told, and may not write to its folder.
+        let path = self.told.join("last-version");
         let before = fs::read_to_string(&path).ok();
         let before = before.as_deref().map(str::trim);
         if before != Some(VERSION) {
-            let _ = fs::create_dir_all(&self.dir);
+            let _ = fs::create_dir_all(&self.told);
             let _ = fs::write(&path, VERSION);
         }
         before.filter(|b| *b != VERSION).map(str::to_string)

@@ -2188,6 +2188,8 @@ mod app {
                     Status::Ready { .. } | Status::Available { .. } => Some((
                         if matches!(view.status, Status::Available { .. }) {
                             "Download and install"
+                        } else if view.everyone {
+                            "Close and update"
                         } else {
                             "Restart to update"
                         },
@@ -2243,7 +2245,7 @@ mod app {
                         }),
                     ));
                 }
-                let automatic = view.settings.automatic();
+                let automatic = view.automatic;
                 menu = menu
                     .child(div().h(px(2.0)))
                     .child(channels)

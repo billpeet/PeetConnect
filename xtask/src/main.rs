@@ -9,7 +9,7 @@
 //!   `dist.rs`), the self-updating download on Linux (see `linux.rs`).
 //! - `install-linux`, `uninstall-linux`: the binaries, desktop entries and icon on a Linux
 //!   desktop (see `linux.rs`).
-//! - `release`, `check-tag`, `notes`, `canary-version`, `manifest`, `keygen`: versioning and the signed update
+//! - `release`, `check-tag`, `notes`, `canary-version`, `is-newer`, `manifest`, `keygen`: versioning and the signed update
 //!   manifest (see `release.rs`).
 
 mod dist;
@@ -47,11 +47,12 @@ fn main() -> Result<()> {
         Some("check-tag") => release::check_tag(&args[1..]),
         Some("notes") => release::notes(&args[1..]),
         Some("canary-version") => release::canary_version(&args[1..]),
+        Some("is-newer") => release::is_newer(&args[1..]),
         Some("manifest") => release::manifest(&args[1..]),
         Some("keygen") => release::keygen(&args[1..]),
         _ => bail!(
             "usage: cargo xtask <icons | dist [--no-build] [--no-installer] \
-             | install-linux | uninstall-linux | release <version> | check-tag <tag> | notes [<version>] | canary-version <number> | manifest | keygen <private-key-file>>"
+             | install-linux | uninstall-linux | release <version> | check-tag <tag> | notes [<version>] | canary-version <number> | is-newer <version> <than> | manifest | keygen <private-key-file>>"
         ),
     }
 }

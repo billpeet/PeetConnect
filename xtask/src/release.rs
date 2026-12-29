@@ -122,6 +122,27 @@ pub fn canary_version(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `cargo xtask is-newer <version> <than>`: fails unless one canary is newer than another.
+pub fn is_newer(args: &[String]) -> Result<()> {
+    let [version, than] = args else {
+        bail!("usage: cargo xtask is-newer <version> <than>");
+    };
+    ensure!(
+        canary_order(version)? > canary_order(than)?,
+        "{version} is not newer than {than}"
+    );
+    println!("{version} is newer than {than}");
+    Ok(())
+}
+
+fn canary_order(version: &str) -> Result<(u64, u64, u64, u64)> {
+    let (released, number) = version
+        .split_once("-canary.")
+        .with_context(|| format!("{version} is not a canary"))?;
+    let (major, minor, patch, _) = parse_version(released)?;
+    Ok((major, minor, patch, number.parse().context("not a number")?))
+}
+
 /// The version of a canary built on `released`: before the next release, after every other.
 fn canary_of(released: &str, number: u64) -> Result<String> {
     let (major, minor, patch, _) = parse_version(released)?;
@@ -417,5 +438,15 @@ mod tests {
         assert_eq!(changelog_section(text, "Unreleased"), Some("- next"));
         assert_eq!(changelog_section(text, "0.2.0"), Some("- first"));
         assert_eq!(changelog_section(text, "0.1.0"), None);
+    }
+
+    #[test]
+    fn canaries_are_ordered_by_number() {
+        let newer = |a: &str, b: &str| is_newer(&[a.to_string(), b.to_string()]).is_ok();
+        assert!(newer("0.5.1-canary.10", "0.5.1-canary.9"));
+        assert!(newer("0.6.1-canary.11", "0.5.1-canary.10"));
+        assert!(!newer("0.5.1-canary.9", "0.5.1-canary.9"));
+        assert!(!newer("0.5.1-canary.9", "0.5.1-canary.10"));
+        assert!(!newer("0.5.1", "0.5.1-canary.10"));
     }
 }

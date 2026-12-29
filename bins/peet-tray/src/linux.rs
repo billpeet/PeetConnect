@@ -99,6 +99,8 @@ struct App {
     notifier: Notifier,
     /// A host this tray started; stopped when the tray quits.
     child: Option<Child>,
+    /// This tray is to have a host, whether or not that still runs.
+    hosting: bool,
     /// systemd runs the host.
     service: bool,
     /// Devices waiting for an answer, by request.
@@ -131,6 +133,7 @@ async fn main_loop(start_host: bool) -> Result<()> {
         icon,
         notifier,
         child: None,
+        hosting: false,
         service: tokio::task::block_in_place(host::service_installed),
         questions: HashMap::new(),
         updates,
@@ -172,8 +175,9 @@ async fn main_loop(start_host: bool) -> Result<()> {
             _ = tokio::signal::ctrl_c() => break,
         }
     }
-    let had_host = app.child_running();
-    if had_host {
+    // One that does not start is a reason to go back, and the version before then needs its host.
+    let had_host = app.hosting;
+    if app.child_running() {
         app.stop_host();
     }
     app.icon.shutdown().await;
@@ -351,7 +355,10 @@ impl App {
         } else if self.child_running() {
             Ok(())
         } else {
-            host::start().map(|child| self.child = Some(child))
+            host::start().map(|child| {
+                self.child = Some(child);
+                self.hosting = true;
+            })
         };
         if let Err(err) = result {
             self.notifier
@@ -364,6 +371,7 @@ impl App {
     /// Asks the host to stop and, if it is ours, waits for it (killing it after a grace period
     /// so a wedged host cannot keep sharing the screen).
     fn stop_host(&mut self) {
+        self.hosting = false;
         self.request(Request::Shutdown);
         if let Some(mut child) = self.child.take() {
             tokio::task::block_in_place(|| host::wait_or_kill(&mut child, Duration::from_secs(3)));

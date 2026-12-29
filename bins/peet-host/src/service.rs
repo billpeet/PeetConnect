@@ -262,8 +262,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         SERVICE_RUNNING,
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SESSIONCHANGE,
     );
-    crate::update::after_start(launch_tray);
-    let _updates = crate::update::spawn(AUTO_UPDATE.load(Ordering::SeqCst));
+    crate::update::start_trays(launch_tray);
+    let _updates = crate::update::spawn(AUTO_UPDATE.load(Ordering::SeqCst), launch_tray);
 
     if let Err(err) = service_loop(&tx, &rx) {
         tracing::error!(%err, "service loop failed");

@@ -88,12 +88,12 @@ jobs:
       - name: Build
         run: |
           if [ "$CHANNEL" = canary ]; then
-            version="cargo xtask canary-version $GITHUB_RUN_NUMBER"
+            set -- canary-version "$GITHUB_RUN_NUMBER"
           else
-            version="cargo xtask check-tag $GITHUB_REF_NAME"
+            set -- check-tag "$GITHUB_REF_NAME"
           fi
           docker run --rm -v "$PWD:/src" -w /src peetconnect-linux \
-            sh -c "$version && cargo xtask dist"
+            sh -c 'cargo xtask "$@" && cargo xtask dist' sh "$@"
       - run: docker run --rm -v "$PWD:/src" debian:12 /src/scripts/test-linux-download.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -144,6 +144,15 @@ jobs:
         if: env.CHANNEL == 'canary'
         run: |
           tag="canary-v$VERSION"
+          # A run that is started again later must not take the channel back.
+          mkdir -p feed
+          if gh release download canary --pattern latest.json --dir feed --clobber; then
+            published=$(jq -r .version feed/latest.json)
+            if cargo xtask is-newer "$published" "$VERSION"; then
+              echo "The canary channel already has $published." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           {
             echo "Built from ${GITHUB_SHA:0:7}: $(git log -1 --format=%s)"
             echo
@@ -159,15 +168,29 @@ jobs:
             gh release create canary --prerelease --latest=false --target "$GITHUB_SHA" \
               --title "Canary channel" \
               --notes "Computers on the Canary channel read latest.json from here. It names the newest canary build."
-          gh release upload canary target/dist/latest.json target/dist/latest.json.sig --clobber
+          # The two files are replaced one after the other, and only work as a pair. So make sure.
+          for try in 1 2 3 4 5; do
+            if gh release upload canary target/dist/latest.json target/dist/latest.json.sig --clobber &&
+              gh release download canary --pattern 'latest.json*' --dir feed --clobber &&
+              cmp feed/latest.json target/dist/latest.json &&
+              cmp feed/latest.json.sig target/dist/latest.json.sig; then
+              break
+            elif [ "$try" = 5 ]; then
+              echo "::error::The canary channel is broken: its manifest and signature may not match. Run this job again."
+              exit 1
+            fi
+            sleep $((try * 10))
+          done
           echo "The canary channel now has $VERSION." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove old canaries
         if: env.CHANNEL == 'canary'
         run: |
-          gh release list --limit 200 --json tagName,createdAt --jq '
-              [.[] | select(.tagName | startswith("canary-v"))] | sort_by(.createdAt) | reverse
-              | .[env.CANARY_KEEP | tonumber:] | .[].tagName' |
+          # By run number: a release's createdAt is the date of its commit.
+          gh release list --limit 200 --json tagName --jq '
+              [.[].tagName | select(test("^canary-v.*-canary[.][0-9]+$"))]
+              | sort_by(split(".") | last | tonumber) | reverse
+              | .[env.CANARY_KEEP | tonumber:] | .[]' |
             while read -r tag; do
               gh release delete "$tag" --yes --cleanup-tag || echo "::warning::could not delete $tag"
             done

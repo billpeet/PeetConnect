@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::apply::{self, Options};
-use crate::store::{Pending, Request, Settings, Store};
+use crate::store::{Outcome, Pending, Request, Settings, Store};
 use crate::{
     download, installed_version, now_unix, offer, system, Channel, Installation, Manifest, Offer,
     Offered, Status, Verified, VERSION,
@@ -42,6 +42,9 @@ pub struct Hooks {
     pub in_use: Box<dyn Fn() -> Vec<String> + Send>,
     /// Runs after the report says that an update installs, and before it does.
     pub before_install: Box<dyn Fn() + Send>,
+    /// Runs when an update was not installed after `before_install`, and this program is still
+    /// there.
+    pub still_here: Box<dyn Fn() + Send>,
     /// Whether to install without asking, if nobody chose in the updater's own settings.
     pub automatic: bool,
     pub log: fn(&str),
@@ -58,6 +61,7 @@ impl Default for Hooks {
         Self {
             in_use: Box::new(Vec::new),
             before_install: Box::new(|| ()),
+            still_here: Box::new(|| ()),
             automatic: true,
             log: |_| (),
         }
@@ -178,16 +182,7 @@ impl Updater {
                 // Somebody else updated. The programs of that version take over.
                 return;
             }
-            let settings = self.store.settings();
-            if settings != self.settings {
-                if settings.channel() != self.settings.channel() {
-                    self.forget();
-                    self.next_check = Instant::now();
-                    self.asked = true;
-                }
-                self.settings = settings;
-                self.next_idle = Instant::now();
-            }
+            self.read_settings();
             match self.store.take_request() {
                 Some(Request::Install { viewer }) => {
                     install = Some(Options {
@@ -210,6 +205,8 @@ impl Updater {
                 self.asked = false;
                 self.next_idle = Instant::now();
                 self.next_check = Instant::now() + CHECK_INTERVAL + jitter();
+                // Someone may have changed their mind during the download.
+                self.read_settings();
                 if self.ready.is_none() {
                     install = None;
                 }
@@ -223,12 +220,27 @@ impl Updater {
         }
     }
 
+    /// Takes in what a person chose. Another channel means another download.
+    fn read_settings(&mut self) {
+        let settings = self.store.settings();
+        if settings == self.settings {
+            return;
+        }
+        if settings.channel() != self.settings.channel() {
+            self.forget();
+            self.next_check = Instant::now();
+            self.asked = true;
+        }
+        self.settings = settings;
+        self.next_idle = Instant::now();
+    }
+
     fn log(&self, text: &str) {
         (self.hooks.log)(text);
     }
 
     fn report(&self, status: &Status) {
-        if let Err(err) = self.store.set_report(status) {
+        if let Err(err) = self.store.set_report(status, Some(self.automatic())) {
             self.log(&format!("{err:#}"));
         }
     }
@@ -241,11 +253,17 @@ impl Updater {
     fn resume(&mut self) {
         // From before; whoever asked has seen that nothing came of it.
         let _ = self.store.take_request();
+        self.finish();
         if let Some(outcome) = self
             .store
             .outcome()
             .filter(|o| o.from == VERSION && now_unix().saturating_sub(o.at) < OUTCOME_IS_NEWS_SECS)
         {
+            if outcome.error.is_some() && !outcome.went_back {
+                // Installing failed, and that started this program again. Not at once, or it
+                // would go on like that.
+                self.next_check = Instant::now() + CHECK_INTERVAL + jitter();
+            }
             if let Some(message) = outcome.error {
                 self.report(&Status::Failed {
                     message,
@@ -279,6 +297,21 @@ impl Updater {
                 self.show_ready(Vec::new());
             }
             None => self.forget(),
+        }
+    }
+
+    /// Has an update finished that was interrupted, for example by a power cut.
+    fn finish(&mut self) {
+        let finished = apply::start_unfinished(&self.installation, &self.store)
+            .and_then(|id| id.map_or(Ok(None), |id| self.wait(&id)));
+        match finished {
+            Ok(Some(outcome)) => self.log(&format!(
+                "finished an interrupted update to {}: {}",
+                outcome.to,
+                outcome.error.as_deref().unwrap_or("it works")
+            )),
+            Ok(None) => {}
+            Err(err) => self.log(&format!("could not finish an interrupted update: {err:#}")),
         }
     }
 
@@ -390,11 +423,14 @@ impl Updater {
 
     /// What installing now would interrupt.
     fn in_use(&self) -> Vec<String> {
-        let viewers = peet_control::blocking_status().map_or(0, |host| host.sessions.len());
+        let viewers =
+            peet_control::blocking_status().map(|host| host.map_or(0, |h| h.sessions.len()));
         let mut found = match viewers {
-            0 => Vec::new(),
-            1 => vec!["a connected viewer".to_string()],
-            n => vec![format!("{n} connected viewers")],
+            Ok(0) => Vec::new(),
+            Ok(1) => vec!["a connected viewer".to_string()],
+            Ok(n) => vec![format!("{n} connected viewers")],
+            // Somebody may be connected to it.
+            Err(_) => vec!["a host that does not answer".to_string()],
         };
         found.extend(system::blockers(&self.installation));
         for other in (self.hooks.in_use)() {
@@ -432,14 +468,23 @@ impl Updater {
                 viewer: false,
             }
         };
-        let started = now_unix();
-        let result = self.start(options).and_then(|()| self.wait(started));
+        let result = self.start(options).and_then(|id| self.wait(&id));
         let (message, went_back) = match result {
-            Ok(None) => return true,
-            Ok(Some((message, went_back))) => (message, went_back),
+            Ok(Some(outcome)) if outcome.postponed => {
+                (self.hooks.still_here)();
+                self.show_ready(self.in_use());
+                return false;
+            }
+            Ok(Some(Outcome {
+                error: Some(error),
+                went_back,
+                ..
+            })) => (error, went_back),
+            Ok(_) => return true,
             Err(err) => (format!("{err:#}"), false),
         };
         self.log(&format!("not updated: {message}"));
+        (self.hooks.still_here)();
         // The download is still there, for the next check or for whoever asks again.
         self.ready = None;
         self.report(&Status::Failed {
@@ -450,7 +495,8 @@ impl Updater {
         false
     }
 
-    fn start(&self, options: Options) -> Result<()> {
+    /// Returns the attempt's ID.
+    fn start(&self, options: Options) -> Result<String> {
         let Some(ready) = &self.ready else {
             anyhow::bail!("nothing to install");
         };
@@ -462,36 +508,26 @@ impl Updater {
         apply::start(&self.installation, &self.store, &ready.manifest, options)
     }
 
-    /// Waits for the installation to end. Usually it ends this program first. Returns why it
-    /// failed, and whether this version is back because of that.
-    fn wait(&self, started: u64) -> Result<Option<(String, bool)>> {
-        let deadline = Instant::now() + INSTALL_TIMEOUT;
-        loop {
-            // It is written while the lock is held.
-            if let Some(outcome) = self.store.outcome().filter(|o| o.at >= started) {
-                return Ok(outcome.error.map(|error| (error, outcome.went_back)));
-            }
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "installing did not finish; see {}",
-                self.store.staging().join("apply.log").display()
-            );
-            if matches!(
-                self.leaving.recv_timeout(Duration::from_millis(500)),
+    /// Waits for the installation to end. Usually it ends this program first. `None` when
+    /// something else does.
+    fn wait(&self, id: &str) -> Result<Option<Outcome>> {
+        apply::wait(&self.store, id, INSTALL_TIMEOUT, |pause| {
+            !matches!(
+                self.leaving.recv_timeout(pause),
                 Err(RecvTimeoutError::Disconnected)
-            ) {
-                return Ok(None);
-            }
-        }
+            )
+        })
     }
 
     /// This program ends, and it was what kept the update waiting.
     fn leave(&mut self) {
+        self.read_settings();
         if !self.automatic() || self.ready.is_none() {
             return;
         }
-        let viewers = peet_control::blocking_status().map_or(0, |host| host.sessions.len());
-        if viewers == 0 && system::blockers(&self.installation).is_empty() {
+        let idle = peet_control::blocking_status()
+            .is_ok_and(|host| host.is_none_or(|host| host.sessions.is_empty()));
+        if idle && system::blockers(&self.installation).is_empty() {
             let result = self.start(Options {
                 quiet: true,
                 viewer: false,
@@ -654,5 +690,89 @@ mod tests {
         assert_eq!(next(&Status::Checking), None);
         assert!(next(&Status::UpToDate { checked: 1 }).is_some());
         assert_eq!(next(&Status::UpToDate { checked: 2 }), None);
+    }
+
+    fn updater(store: &Store) -> (Updater, Sender<Sender<()>>) {
+        let (leave, leaving) = std::sync::mpsc::channel();
+        let updater = Updater {
+            installation: Installation {
+                scope: crate::Scope::User,
+                dir: store.dir().to_path_buf(),
+            },
+            hooks: Hooks::default(),
+            settings: store.settings(),
+            leaving,
+            next_check: Instant::now() + FIRST_CHECK,
+            next_idle: Instant::now(),
+            asked: false,
+            failing_since: None,
+            ready: None,
+            _lock: store.lock().unwrap().unwrap(),
+            store: store.clone(),
+        };
+        (updater, leave)
+    }
+
+    fn failed(went_back: bool) -> Outcome {
+        Outcome {
+            id: "1".into(),
+            from: VERSION.into(),
+            to: "9.9.9".into(),
+            error: Some("no room".into()),
+            went_back,
+            postponed: false,
+            failures: u32::from(!went_back),
+            at: now_unix(),
+        }
+    }
+
+    #[test]
+    fn a_failed_installation_is_not_tried_again_at_once() {
+        let temporary = crate::store::tests::Temporary::new("again");
+        let store = &temporary.0;
+        let (mut updater, _leave) = updater(store);
+        store.set_outcome(&failed(false)).unwrap();
+        updater.resume();
+        assert!(updater.next_check > Instant::now() + CHECK_INTERVAL / 2);
+        assert!(matches!(
+            store.report().status,
+            Status::Failed {
+                went_back: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn another_channel_drops_what_was_ready() {
+        let temporary = crate::store::tests::Temporary::new("channel");
+        let store = &temporary.0;
+        let (mut updater, _leave) = updater(store);
+        let package = store.dir().join("package");
+        std::fs::write(&package, b"hello").unwrap();
+        let about = crate::Package {
+            url: String::new(),
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into(),
+            size: 5,
+        };
+        updater.ready = Some(Ready {
+            manifest: Manifest {
+                version: "9.9.9".into(),
+                published: String::new(),
+                notes: String::new(),
+                channel: Channel::Stable,
+                installer: about.clone(),
+                linux: Some(about.clone()),
+            },
+            since: 0,
+            _package: Verified::open(&package, "9.9.9", &about).unwrap(),
+        });
+        store.change(|s| s.automatic = Some(false)).unwrap();
+        updater.read_settings();
+        assert!(updater.ready.is_some() && !updater.automatic());
+        store.change(|s| s.channel = Some(Channel::Canary)).unwrap();
+        updater.read_settings();
+        assert!(updater.ready.is_none());
+        assert!(updater.asked && updater.next_check <= Instant::now());
     }
 }

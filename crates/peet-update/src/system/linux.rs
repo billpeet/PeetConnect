@@ -126,6 +126,13 @@ pub(crate) fn unpack(package: &Verified, to: &Path) -> Result<()> {
             "the download has a file with a bad name: {}",
             path.display()
         );
+        // Links could lead out of the folder, and there are none in it.
+        let kind = entry.header().entry_type();
+        anyhow::ensure!(
+            kind.is_file() || kind.is_dir(),
+            "the download has something other than a file: {}",
+            path.display()
+        );
         let target = to.join(&inside);
         if let Some(dir) = target.parent() {
             fs::create_dir_all(dir)?;
@@ -134,7 +141,15 @@ pub(crate) fn unpack(package: &Verified, to: &Path) -> Result<()> {
             .unpack(&target)
             .with_context(|| format!("unpacking {}", inside.display()))?;
     }
-    Ok(())
+    sync(to)
+}
+
+/// Has everything written so far reach the disk, so that a power cut after two folders changed
+/// places does not leave empty files in one.
+fn sync(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|dir| Ok(rustix::fs::syncfs(dir)?))
+        .with_context(|| format!("writing {}", dir.display()))
 }
 
 /// Fails unless every program in `app` starts here and is `version`. One built for a newer
@@ -166,6 +181,23 @@ pub(crate) fn put_in_use(root: &Path, next: &Path) -> Result<()> {
     } else {
         fs::rename(next, &app).with_context(|| format!("creating {}", app.display()))
     }
+}
+
+/// Finishes [`put_in_use`] if it stopped halfway: `version` was in use before.
+pub(crate) fn keep_previous(root: &Path, version: &str) -> Result<()> {
+    let (next, previous) = (root.join("next"), root.join("previous"));
+    // With a swap in three steps it can also be here.
+    for left in [next, app(root).with_extension("swap")] {
+        if version_in(&left).as_deref() == Some(version) {
+            remove_dir(&previous)?;
+            fs::rename(left, &previous)?;
+        }
+    }
+    anyhow::ensure!(
+        version_in(&previous).as_deref() == Some(version),
+        "version {version} is gone"
+    );
+    Ok(())
 }
 
 /// Puts the previous version back in use and drops the other.
@@ -215,13 +247,50 @@ pub fn set_up() -> Result<Option<String>> {
         )?;
     try_out(from, VERSION)?;
     let root = root()?;
+    let _lock = lock(&root)?;
     let before = version_in(&app(&root));
     let next = root.join("next");
     remove_dir(&next)?;
     copy_dir(from, &next)?;
+    sync(&next)?;
     put_in_use(&root, &next)?;
+    keep_others(&root)?;
     integrate()?;
     Ok(before)
+}
+
+/// Keeps updates away while the files change.
+fn lock(root: &Path) -> Result<File> {
+    crate::store::Store::of(&Installation {
+        scope: Scope::User,
+        dir: root.to_path_buf(),
+    })
+    .lock_apply()?
+    .context("an update is being installed; try again in a minute")
+}
+
+/// Renames programs in `~/.local/bin` that are not ours but have the names of ours, such as those
+/// of `cargo xtask install-linux`.
+fn keep_others(root: &Path) -> Result<()> {
+    for (link, target) in Integration::plan(root)?.links {
+        if fs::symlink_metadata(&link).is_ok() && !is_link_to(&link, &target) {
+            let old = (1..1000)
+                .map(|n| link.with_extension(format!("old{n}")))
+                .find(|old| fs::symlink_metadata(old).is_err())
+                .context("no free name")?;
+            fs::rename(&link, &old).with_context(|| format!("renaming {}", link.display()))?;
+            eprintln!(
+                "{} was there already; it is {} now.",
+                link.display(),
+                old.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_link_to(link: &Path, target: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|to| to == target)
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
@@ -293,32 +362,40 @@ impl Integration {
 
 /// Points links and menu entries at the version in use. Run by that version after an update.
 pub fn integrate() -> Result<()> {
-    let plan = Integration::plan(&root()?)?;
+    let root = root()?;
+    let plan = Integration::plan(&root)?;
     for (link, target) in &plan.links {
         make_parent(link)?;
-        // Also takes the place of a program `cargo xtask install-linux` put there.
-        let new = link.with_extension("new");
-        let _ = fs::remove_file(&new);
-        std::os::unix::fs::symlink(target, &new)
-            .and_then(|()| fs::rename(&new, link))
-            .with_context(|| format!("creating {}", link.display()))?;
+        // Somebody put something else there since `peet setup`: theirs to decide.
+        if fs::symlink_metadata(link).is_err() {
+            std::os::unix::fs::symlink(target, link)
+                .with_context(|| format!("creating {}", link.display()))?;
+        }
     }
     for (path, text) in &plan.entries {
-        make_parent(path)?;
-        fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        replace(path, text.as_bytes())?;
     }
     for (path, from) in &plan.icons {
-        make_parent(path)?;
-        fs::copy(from, path).with_context(|| format!("writing {}", path.display()))?;
+        replace(path, &fs::read(from)?)?;
     }
     refresh_menu();
     Ok(())
+}
+
+/// Writes a file beside `path` and renames it, so that a link there is replaced, not followed.
+fn replace(path: &Path, content: &[u8]) -> Result<()> {
+    make_parent(path)?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temporary, content)
+        .and_then(|()| fs::rename(&temporary, path))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// `peet setup --remove`. Settings and pairings stay.
 pub fn remove() -> Result<()> {
     let root = root()?;
     anyhow::ensure!(root.exists(), "{} does not exist", root.display());
+    let _lock = lock(&root)?;
     let config = dirs::config_dir().context("no configuration folder")?;
     let unit = config.join("systemd/user").join(UNIT);
     let bin = app(&root).join("bin");
@@ -335,13 +412,25 @@ pub fn remove() -> Result<()> {
     );
     let plan = Integration::plan(&root)?;
     for (link, target) in &plan.links {
-        if fs::read_link(link).is_ok_and(|to| to == *target) {
+        if is_link_to(link, target) {
             fs::remove_file(link)?;
         }
     }
     let autostart = config.join("autostart/peetconnect-tray.desktop");
-    let mut files: Vec<_> = plan.entries.into_iter().map(|(path, _)| path).collect();
-    files.extend(plan.icons.into_iter().map(|(path, _)| path));
+    // Only what is still as we wrote it. Another installation has files of the same names.
+    let ours = |path: &Path, content: &[u8]| fs::read(path).is_ok_and(|now| now == content);
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut all_ours = true;
+    for (path, text) in plan.entries {
+        if ours(&path, text.as_bytes()) {
+            files.push(path);
+        } else {
+            all_ours &= !path.exists();
+        }
+    }
+    if all_ours {
+        files.extend(plan.icons.into_iter().map(|(path, _)| path));
+    }
     if mentions(&autostart, "peet-tray") {
         files.push(autostart);
     }
@@ -431,39 +520,57 @@ mod tests {
     }
 
     #[test]
+    fn a_swap_that_stopped_halfway_is_finished() {
+        let temporary = Temporary::new("halfway");
+        let root = temporary.0.dir();
+        version(root, "app", "1.0.1");
+        version(root, "previous", "0.9.0");
+        assert!(keep_previous(root, "1.0.0").is_err());
+        version(root, "next", "1.0.0");
+        keep_previous(root, "1.0.0").unwrap();
+        // And once more, with nothing left to do.
+        keep_previous(root, "1.0.0").unwrap();
+        assert_eq!(version_in(&root.join("previous")).as_deref(), Some("1.0.0"));
+        assert!(!root.join("next").exists());
+    }
+
+    #[test]
     fn unpacks_without_the_outer_folder() {
         let temporary = Temporary::new("unpack");
         let dir = temporary.0.dir();
         let from = version(dir, "PeetConnect-1.0.0-linux-x64", "1.0.0");
         fs::create_dir(from.join("bin")).unwrap();
         fs::write(from.join("bin/peet"), "#!/bin/sh\n").unwrap();
-        std::os::unix::fs::symlink("peet", from.join("bin/link")).unwrap();
-        let package = dir.join("package.tar.gz");
-        let made = Command::new("tar")
-            .args(["-czf".as_ref(), package.as_os_str(), "-C".as_ref()])
-            .arg(dir)
-            .arg("PeetConnect-1.0.0-linux-x64")
-            .status()
-            .unwrap();
-        assert!(made.success());
-        let bytes = fs::read(&package).unwrap();
-        let verified = Verified::open(
-            &package,
-            "1.0.0",
-            &crate::Package {
-                url: String::new(),
-                sha256: crate::hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()),
-                size: bytes.len() as u64,
-            },
-        )
-        .unwrap();
+        let pack = || {
+            let package = dir.join("package.tar.gz");
+            let made = Command::new("tar")
+                .args(["-czf".as_ref(), package.as_os_str(), "-C".as_ref()])
+                .arg(dir)
+                .arg("PeetConnect-1.0.0-linux-x64")
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let bytes = fs::read(&package).unwrap();
+            let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
+            Verified::open(
+                &package,
+                "1.0.0",
+                &crate::Package {
+                    url: String::new(),
+                    sha256: crate::hex(hash.as_ref()),
+                    size: bytes.len() as u64,
+                },
+            )
+            .unwrap()
+        };
         let next = dir.join("next");
-        unpack(&verified, &next).unwrap();
+        unpack(&pack(), &next).unwrap();
         assert_eq!(version_in(&next).as_deref(), Some("1.0.0"));
-        assert_eq!(
-            fs::read_link(next.join("bin/link")).unwrap(),
-            Path::new("peet")
-        );
+        assert!(next.join("bin/peet").is_file());
         assert!(try_out(&next, "1.0.0").is_err());
+
+        // A link could have the file after it written anywhere.
+        std::os::unix::fs::symlink("/tmp", from.join("bin/link")).unwrap();
+        assert!(unpack(&pack(), &next).is_err());
     }
 }

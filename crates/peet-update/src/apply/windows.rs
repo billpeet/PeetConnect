@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use super::{wait_until_works, Log, Plan};
+use super::{
+    back_again, begin, look_at_host, wait_until_works, Before, End, Log, Plan, Unfinished,
+};
 use crate::store::Store;
-use crate::system::{self, CLOSED_TRAYS};
+use crate::system::{self, InstallProcess};
 use crate::{Installation, Scope, Verified};
 
 /// What the installer replaces.
@@ -21,47 +23,44 @@ const FILES: [&str; 4] = [
     "peet.exe",
 ];
 
-pub(super) fn start(installation: &Installation, store: &Store) -> Result<()> {
+pub(super) fn start(installation: &Installation, store: &Store, plan: &Path) -> Result<()> {
     let copy = store.staging().join("peet-apply.exe");
     let own = system::program(installation, "peet");
+    // Not into a file that somebody may still have open.
+    let _ = fs::remove_file(&copy);
     fs::copy(&own, &copy).with_context(|| format!("copying {}", own.display()))?;
-    system::detach(
-        Command::new(copy)
-            .args(["update", "--apply"])
-            .arg(store.dir()),
-    )
+    system::detach(Command::new(copy).args(["update", "--apply"]).arg(plan))
 }
 
-/// Installs. `Some` says why the new version did not work; the old one is back then.
-pub(super) fn install(
-    plan: &Plan,
-    store: &Store,
-    package: &Verified,
-    log: &Log,
-) -> Result<Option<String>> {
+/// Installs.
+pub(super) fn install(plan: &Plan, store: &Store, package: &Verified, log: &Log) -> Result<End> {
     let previous = store.staging().join("previous");
     let _ = fs::remove_dir_all(&previous);
     copy(&plan.dir, &previous).context("keeping the version before")?;
 
     let running = system::processes(&plan.dir);
-    let trays: Vec<u32> = running
-        .iter()
-        .filter(|p| p.name.eq_ignore_ascii_case("peet-tray.exe"))
-        .map(|p| p.pid)
-        .collect();
-    let before = Before {
-        service: plan.scope == Scope::Machine && system::service_active(),
-        tray: !trays.is_empty(),
-        closed_trays: fs::read(store.staging().join(CLOSED_TRAYS)).ok(),
-    };
+    let trays = trays(&running);
+    let service = plan.scope == Scope::Machine && system::service_active();
     // A host someone started in a console does not come back.
-    let host = peet_control::blocking_status().is_some_and(|host| {
-        before.service
-            || running
-                .iter()
-                .any(|p| p.pid == host.pid && trays.contains(&p.parent))
-    });
-    log.line(format_args!("{before:?}, host: {host}"));
+    let ours = |pid: Option<u32>| {
+        service
+            || pid.map_or(!trays.is_empty(), |pid| {
+                running
+                    .iter()
+                    .any(|p| p.pid == pid && trays.contains(&p.parent))
+            })
+    };
+    let Some(host) = look_at_host(plan.quiet, ours) else {
+        return Ok(End::Postponed);
+    };
+    let before = Before {
+        service,
+        tray: !trays.is_empty(),
+        host,
+        closed_trays: fs::read_to_string(system::closed_trays(store)).ok(),
+    };
+    log.line(format_args!("{before:?}"));
+    begin(plan, &before, store)?;
 
     let installer_log = store.staging().join("install.log");
     let status = system::installer(package, plan.scope, plan.quiet, &installer_log)
@@ -76,21 +75,10 @@ pub(super) fn install(
         Ok(())
     });
     let result = match installed {
-        Ok(()) => {
-            let works = try_out(&plan.dir, &package.version)
-                .and_then(|()| wait_until_works(&package.version, host, || Ok(())));
-            match works {
-                Ok(()) => Ok(None),
-                Err(err) => {
-                    log.line(format_args!("does not work: {err:#}"));
-                    go_back(plan, store, &previous, &before)?;
-                    Ok(Some(format!("{err:#}")))
-                }
-            }
-        }
+        Ok(()) => settle(plan, &before, store, log),
         // Nothing wrong with the version: worth another try later.
         Err(err) => {
-            go_back(plan, store, &previous, &before)?;
+            go_back(plan, &before, store)?;
             Err(err)
         }
     };
@@ -100,23 +88,59 @@ pub(super) fn install(
     result
 }
 
-/// What ran before.
-#[derive(Debug)]
-struct Before {
-    service: bool,
-    tray: bool,
-    closed_trays: Option<Vec<u8>>,
+/// Finishes what [`install`] began, probably before the computer was started again.
+pub(super) fn finish(unfinished: &Unfinished, store: &Store, log: &Log) -> Result<End> {
+    let Unfinished { plan, before } = unfinished;
+    // What runs now is what counts: nobody may have signed in since.
+    let tray = !trays(&system::processes(&plan.dir)).is_empty();
+    let before = Before {
+        tray,
+        host: before.host && (before.service || tray),
+        ..before.clone()
+    };
+    log.line(format_args!("{before:?}"));
+    let version = &plan.manifest.version;
+    if let Err(err) = try_out(&plan.dir, version) {
+        // The installer may have replaced some of the programs and not the others.
+        log.line(format_args!("{err:#}"));
+        go_back(plan, &before, store)?;
+        anyhow::bail!("installing PeetConnect {version} was interrupted");
+    }
+    settle(plan, &before, store, log)
 }
 
-fn go_back(plan: &Plan, store: &Store, previous: &Path, before: &Before) -> Result<()> {
+fn trays(running: &[InstallProcess]) -> Vec<u32> {
+    running
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case("peet-tray.exe"))
+        .map(|p| p.pid)
+        .collect()
+}
+
+/// Goes back if the new version does not work.
+fn settle(plan: &Plan, before: &Before, store: &Store, log: &Log) -> Result<End> {
+    let version = &plan.manifest.version;
+    let works = try_out(&plan.dir, version)
+        .and_then(|()| wait_until_works(version, before.host, || Ok(())));
+    let Err(err) = works else {
+        return Ok(End::Works);
+    };
+    log.line(format_args!("does not work: {err:#}"));
+    go_back(plan, before, store)?;
+    Ok(back_again(&err, &plan.from, before.host))
+}
+
+fn go_back(plan: &Plan, before: &Before, store: &Store) -> Result<()> {
+    let previous = store.staging().join("previous");
     if before.service {
-        service("Stop-Service")?;
+        // If that fails, ending its process below does it.
+        let _ = service("Stop-Service");
     }
     // The last of them may need a moment to be gone.
     let mut tries = 0;
     loop {
         system::end_processes(&plan.dir);
-        match copy(previous, &plan.dir) {
+        match copy(&previous, &plan.dir) {
             Ok(()) => break,
             Err(err) if tries == 20 => return Err(err).context("putting the old version back"),
             Err(_) => tries += 1,
@@ -127,7 +151,7 @@ fn go_back(plan: &Plan, store: &Store, previous: &Path, before: &Before) -> Resu
     if before.service {
         // The service starts the trays that were closed for the update.
         if let Some(trays) = &before.closed_trays {
-            fs::write(store.staging().join(CLOSED_TRAYS), trays)?;
+            fs::write(system::closed_trays(store), trays)?;
         }
         service("Start-Service")?;
     } else if before.tray && plan.scope == Scope::User {

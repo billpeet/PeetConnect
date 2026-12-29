@@ -88,6 +88,10 @@ Filename: "{app}\peet-tray.exe"; Description: "Start PeetConnect Tray"; Flags: n
 ; After a silent update, bring back a tray this setup closed.
 Filename: "{app}\peet-tray.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchTray
 
+[UninstallDelete]
+; What the service's updates leave.
+Type: filesandordirs; Name: "{app}\updates"
+
 [Code]
 const
   WM_CLOSE = $0010;

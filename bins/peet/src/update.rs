@@ -18,9 +18,12 @@ pub struct Update {
     /// Whether updates install by themselves once nothing is in use.
     #[arg(long, value_name = "on|off", value_parser = on_off)]
     automatic: Option<bool>,
-    /// Internal: install what was downloaded into this folder.
+    /// Internal: do the installation that this file describes.
     #[arg(long, hide = true, exclusive = true)]
     apply: Option<PathBuf>,
+    /// Internal: this is already the second try, as administrator.
+    #[arg(long, hide = true)]
+    elevated: bool,
 }
 
 fn on_off(text: &str) -> Result<bool, String> {
@@ -87,10 +90,12 @@ pub fn setup(args: &Setup) -> Result<()> {
 pub fn run(args: &Update, json: bool) -> Result<()> {
     use anyhow::Context as _;
     use peet_update::store::Store;
-    use peet_update::{Channel, Offered, Scope, VERSION};
+    #[cfg(windows)]
+    use peet_update::Scope;
+    use peet_update::{Channel, Offered, VERSION};
 
-    if let Some(dir) = &args.apply {
-        return peet_update::apply::run(dir);
+    if let Some(plan) = &args.apply {
+        return peet_update::apply::run(plan);
     }
     let channel = args
         .channel
@@ -109,6 +114,13 @@ pub fn run(args: &Update, json: bool) -> Result<()> {
             })
             .context("changing the update settings (a copy for everyone needs an administrator)")?;
         if channel.is_none() && !args.check {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    if let (Some(installation), Some(store), false) = (&installation, &store, args.check) {
+        if installation.scope == Scope::Machine && install_for_everyone(installation, store, args)?
+        {
             return Ok(());
         }
     }
@@ -163,20 +175,8 @@ pub fn run(args: &Update, json: bool) -> Result<()> {
     };
 
     eprintln!("Downloading PeetConnect {}...", manifest.version);
-    #[cfg(windows)]
-    if installation.scope == Scope::Machine {
-        peet_update::install_for_everyone(channel, |_| true)?;
-        eprintln!(
-            "Installing PeetConnect {}. PeetConnect programs close and start again by \
-             themselves.",
-            manifest.version
-        );
-        return Ok(());
-    }
-    debug_assert_eq!(installation.scope, Scope::User);
     peet_update::download(manifest, &store.staging(), |_| true)?;
-    let started = peet_update::now_unix();
-    peet_update::apply::start(
+    let id = peet_update::apply::start(
         &installation,
         &store,
         manifest,
@@ -191,23 +191,44 @@ pub fn run(args: &Update, json: bool) -> Result<()> {
         eprintln!("Log: {}", store.staging().join("apply.log").display());
         return Ok(());
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_mins(5);
-    while std::time::Instant::now() < deadline {
-        if let Some(outcome) = store.outcome().filter(|o| o.at >= started) {
-            return match outcome.error {
-                None => {
-                    println!("PeetConnect {} is installed.", outcome.to);
-                    Ok(())
-                }
-                Some(error) => Err(anyhow::anyhow!(error)),
-            };
+    let outcome =
+        peet_update::apply::wait(&store, &id, std::time::Duration::from_mins(5), |pause| {
+            std::thread::sleep(pause);
+            true
+        })?
+        .context("nobody waited")?;
+    match outcome.error {
+        None => {
+            println!("PeetConnect {} is installed.", outcome.to);
+            Ok(())
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        Some(error) => Err(anyhow::anyhow!(error)),
     }
-    anyhow::bail!(
-        "installing did not finish; see {}",
-        store.staging().join("apply.log").display()
-    )
+}
+
+/// A copy for everyone takes an administrator, and its service does the work if there is one.
+/// Returns false when this program is to do it.
+#[cfg(windows)]
+fn install_for_everyone(
+    installation: &peet_update::Installation,
+    store: &peet_update::store::Store,
+    args: &Update,
+) -> Result<bool> {
+    if !store.can_install() {
+        anyhow::ensure!(!args.elevated, "this needs an administrator");
+        peet_update::update_elevated(installation, "");
+        eprintln!("Windows asks for an administrator, who can install the update.");
+        return Ok(true);
+    }
+    if !peet_update::service_active() {
+        return Ok(false);
+    }
+    store.request(peet_update::store::Request::Install { viewer: false })?;
+    eprintln!(
+        "The PeetConnect service looks for a new version now and installs it. PeetConnect \
+         programs close and start again by themselves."
+    );
+    Ok(true)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

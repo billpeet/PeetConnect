@@ -32,6 +32,9 @@ struct Installed {
     worker: Option<Worker>,
     read: Instant,
     view: View,
+    /// What a check from here found, for a copy whose updater only an administrator can ask.
+    #[cfg(windows)]
+    found: std::sync::Arc<std::sync::Mutex<Option<Status>>>,
     /// When someone chose to update: start over as the new version once it is there. Not much
     /// later, when it may be another update and they are busy.
     restart: Option<Instant>,
@@ -41,6 +44,10 @@ struct Installed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub status: Status,
+    /// Installs without asking.
+    pub automatic: bool,
+    /// Installed for everyone: the viewer closes for an update and nothing opens it again.
+    pub everyone: bool,
     pub settings: Settings,
 }
 
@@ -73,8 +80,12 @@ impl Updates {
             Installed {
                 view: View {
                     status: Status::Unknown,
+                    automatic: store.settings().automatic(),
+                    everyone: installation.scope == peet_update::Scope::Machine,
                     settings: store.settings(),
                 },
+                #[cfg(windows)]
+                found: std::sync::Arc::default(),
                 installation,
                 store,
                 worker,
@@ -116,7 +127,14 @@ impl Updates {
     }
 
     pub fn check(&mut self) {
-        self.act(|installed| installed.store.request(Request::Check));
+        self.act(|installed| {
+            #[cfg(windows)]
+            if installed.for_everyone() {
+                installed.look();
+                return Ok(());
+            }
+            installed.store.request(Request::Check)
+        });
     }
 
     /// Installs what is ready, and has the viewer start over as that version.
@@ -125,12 +143,7 @@ impl Updates {
             installed.restart = Some(Instant::now());
             #[cfg(windows)]
             if installed.for_everyone() {
-                let channel = installed.view.settings.channel();
-                std::thread::spawn(move || {
-                    if let Err(err) = peet_update::install_for_everyone(channel, |_| true) {
-                        tracing::warn!("could not update: {err:#}");
-                    }
-                });
+                peet_update::update_elevated(&installed.installation, "");
                 return Ok(());
             }
             installed.store.request(Request::Install { viewer: true })
@@ -141,9 +154,10 @@ impl Updates {
         self.act(|installed| {
             #[cfg(windows)]
             if installed.for_everyone() {
-                peet_update::run_elevated(
-                    &peet_update::program(&installed.installation, "peet"),
-                    &format!("update --check --channel {}", channel.name()),
+                *installed.found.lock().expect("found poisoned") = None;
+                peet_update::update_elevated(
+                    &installed.installation,
+                    &format!("--check --channel {}", channel.name()),
                 );
                 return Ok(());
             }
@@ -152,7 +166,18 @@ impl Updates {
     }
 
     pub fn set_automatic(&mut self, automatic: bool) {
-        self.act(|installed| installed.store.change(|s| s.automatic = Some(automatic)));
+        self.act(|installed| {
+            #[cfg(windows)]
+            if installed.for_everyone() {
+                let choice = if automatic { "on" } else { "off" };
+                peet_update::update_elevated(
+                    &installed.installation,
+                    &format!("--automatic {choice}"),
+                );
+                return Ok(());
+            }
+            installed.store.change(|s| s.automatic = Some(automatic))
+        });
     }
 
     fn act(&mut self, act: impl FnOnce(&mut Installed) -> anyhow::Result<()>) {
@@ -185,7 +210,14 @@ impl Installed {
     fn read(&mut self) {
         let version = peet_update::installed_version(&self.installation);
         let report = self.store.report();
+        let settings = self.store.settings();
         self.view = View {
+            // The service has a setting of its own, for as long as nobody chose here.
+            everyone: self.view.everyone,
+            automatic: settings
+                .automatic
+                .or(report.automatic.filter(|_| report.current == VERSION))
+                .unwrap_or(true),
             status: if version != VERSION {
                 Status::Installed { version }
             } else if report.current == VERSION {
@@ -193,8 +225,40 @@ impl Installed {
             } else {
                 Status::Unknown
             },
-            settings: self.store.settings(),
+            settings,
         };
+        #[cfg(windows)]
+        if matches!(self.view.status, Status::Unknown | Status::UpToDate { .. }) {
+            if let Some(found) = &*self.found.lock().expect("found poisoned") {
+                self.view.status = found.clone();
+            }
+        }
+    }
+
+    /// Checks from here. Installing what it finds is then up to an administrator.
+    #[cfg(windows)]
+    fn look(&self) {
+        use peet_update::Offered;
+
+        let (found, channel) = (self.found.clone(), self.store.settings().channel());
+        let set = move |status| *found.lock().expect("found poisoned") = Some(status);
+        set(Status::Checking);
+        std::thread::spawn(move || {
+            set(match peet_update::check(VERSION, channel) {
+                Ok(Offered::Update(manifest)) => Status::Available {
+                    version: manifest.version,
+                },
+                Ok(Offered::WaitForStable) => Status::WaitingForStable,
+                Ok(Offered::Current) => Status::UpToDate {
+                    checked: peet_update::now_unix(),
+                },
+                Err(err) => Status::Failed {
+                    message: format!("{err:#}"),
+                    since: peet_update::now_unix(),
+                    went_back: false,
+                },
+            });
+        });
     }
 
     #[cfg(windows)]

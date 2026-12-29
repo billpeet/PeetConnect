@@ -415,7 +415,7 @@ impl Status {
             Self::Checking => "Checking for updates…".into(),
             Self::WaitingForStable => "Moves to Stable with its next release".into(),
             Self::Available { version } => {
-                format!("PeetConnect {version} is available (metered connection)")
+                format!("PeetConnect {version} is available")
             }
             Self::Downloading {
                 version,

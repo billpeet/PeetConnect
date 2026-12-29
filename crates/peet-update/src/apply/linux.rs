@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-use super::{wait_until_works, Log, Plan};
+use super::{
+    back_again, begin, look_at_host, wait_until_works, Before, End, Log, Plan, Unfinished,
+};
 use crate::store::Store;
 use crate::system::{self, UNIT};
 use crate::{Installation, Verified};
@@ -24,9 +26,9 @@ const PASS_ON: [&str; 5] = [
     "PEETCONNECT_UPDATE_MANIFEST",
 ];
 
-pub(super) fn start(installation: &Installation, store: &Store) -> Result<()> {
+pub(super) fn start(installation: &Installation, _: &Store, plan: &Path) -> Result<()> {
     let mut command = Command::new(system::program(installation, "peet"));
-    command.args(["update", "--apply"]).arg(store.dir());
+    command.args(["update", "--apply"]).arg(plan);
     detach(&command)
 }
 
@@ -50,7 +52,14 @@ fn detach(command: &Command) -> Result<()> {
     {
         return Ok(());
     }
-    // No systemd for the user: then no service either.
+    // It would end with the service, which it restarts, and leave things halfway.
+    let group = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    anyhow::ensure!(
+        !group.contains(UNIT),
+        "systemd-run could not start {}",
+        command.get_program().to_string_lossy()
+    );
+    // Probably there is no systemd for the user: then no service either.
     let mut child = Command::new(command.get_program())
         .args(command.get_args())
         .stdin(Stdio::null())
@@ -63,54 +72,89 @@ fn detach(command: &Command) -> Result<()> {
     Ok(())
 }
 
-/// Installs. `Some` says why the new version did not work; the old one is back then.
-pub(super) fn install(
-    plan: &Plan,
-    _: &Store,
-    package: &Verified,
-    log: &Log,
-) -> Result<Option<String>> {
+/// Installs.
+pub(super) fn install(plan: &Plan, store: &Store, package: &Verified, log: &Log) -> Result<End> {
     let root = &plan.dir;
     let next = root.join("next");
     system::unpack(package, &next)?;
     if let Err(err) = system::try_out(&next, &package.version) {
         let _ = fs::remove_dir_all(&next);
-        return Ok(Some(format!("{err:#}")));
+        return Ok(End::WentBack(format!("{err:#}")));
     }
 
-    let service = service_active();
-    let tray = trays(root) > 0;
+    let (service, tray) = (service_active(), trays(root) > 0);
     // A host someone started in a terminal is left alone.
-    let host =
-        peet_control::blocking_status().is_some_and(|host| service || started_by_tray(host.pid));
-    log.line(format_args!(
-        "service: {service}, tray: {tray}, host: {host}"
-    ));
+    let ours = |pid: Option<u32>| service || pid.map_or(tray, started_by_tray);
+    let Some(host) = look_at_host(plan.quiet, ours) else {
+        let _ = fs::remove_dir_all(&next);
+        return Ok(End::Postponed);
+    };
+    let before = Before {
+        service,
+        tray,
+        host,
+        closed_trays: None,
+    };
+    log.line(format_args!("{before:?}"));
+    begin(plan, &before, store)?;
     system::put_in_use(root, &next)?;
     refresh(root, log);
-    let works = restart(service).and_then(|()| {
-        wait_until_works(&package.version, host, || {
-            anyhow::ensure!(
-                !tray || trays(&system::app(root)) > 0,
-                "the tray does not start"
-            );
-            Ok(())
-        })
-    });
-    let Err(err) = works else {
-        return Ok(None);
-    };
+    let works = restart(service).and_then(|()| works(plan, &before));
+    settle(plan, &before, works, log)
+}
 
+/// Finishes what [`install`] began, probably before the computer was started again.
+pub(super) fn finish(unfinished: &Unfinished, _: &Store, log: &Log) -> Result<End> {
+    let Unfinished { plan, before } = unfinished;
+    let root = &plan.dir;
+    let version = &plan.manifest.version;
+    if system::version_in(&system::app(root)).as_ref() != Some(version) {
+        let _ = fs::remove_dir_all(root.join("next"));
+        anyhow::bail!("installing PeetConnect {version} was interrupted");
+    }
+    system::keep_previous(root, &plan.from)?;
+    refresh(root, log);
+    // What runs now is what counts: nobody may have signed in since.
+    let service = service_active() || (before.service && service_state() == "failed");
+    let tray = trays(root) > 0;
+    let before = Before {
+        service,
+        tray,
+        host: before.host && (service || tray),
+        closed_trays: None,
+    };
+    log.line(format_args!("{before:?}"));
+    // It may have stopped before it got to the service, which then still runs the old version.
+    let old = peet_control::blocking_status()
+        .is_ok_and(|host| host.is_some_and(|host| host.version != *version));
+    let works = restart(service && old).and_then(|()| works(plan, &before));
+    settle(plan, &before, works, log)
+}
+
+fn works(plan: &Plan, before: &Before) -> Result<()> {
+    let app = system::app(&plan.dir);
+    wait_until_works(&plan.manifest.version, before.host, || {
+        anyhow::ensure!(!before.tray || trays(&app) > 0, "the tray does not start");
+        Ok(())
+    })
+}
+
+/// Goes back if it does not work.
+fn settle(plan: &Plan, before: &Before, works: Result<()>, log: &Log) -> Result<End> {
+    let Err(err) = works else {
+        return Ok(End::Works);
+    };
+    let root = &plan.dir;
     log.line(format_args!("does not work: {err:#}"));
     system::go_back(root)?;
     refresh(root, log);
-    if let Err(err) = restart(service) {
+    if let Err(err) = restart(before.service) {
         log.line(format_args!("{err:#}"));
     }
-    if tray && trays(root) == 0 {
+    if before.tray && trays(root) == 0 {
         detach(&Command::new(system::app(root).join("bin/peet-tray")))?;
     }
-    Ok(Some(format!("{err:#}")))
+    Ok(back_again(&err, &plan.from, before.host))
 }
 
 /// Has the version in use point links and menu entries at itself.
@@ -123,12 +167,21 @@ fn refresh(root: &Path, log: &Log) {
     }
 }
 
+/// Whether systemd runs the host, or is about to again.
 fn service_active() -> bool {
+    matches!(
+        service_state().as_str(),
+        "active" | "activating" | "reloading"
+    )
+}
+
+fn service_state() -> String {
     Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", UNIT])
+        .args(["--user", "show", "-P", "ActiveState", UNIT])
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 fn restart(service: bool) -> Result<()> {

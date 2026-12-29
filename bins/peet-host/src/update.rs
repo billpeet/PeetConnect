@@ -3,7 +3,7 @@
 //! On Windows the service updates a copy that is installed for everyone; in a user's own copy
 //! the tray does. Before installing, the service notes which sessions have a tray and says so in
 //! the updater's report, which makes those trays quit. The new service starts them again
-//! ([`after_start`]).
+//! ([`start_trays`]).
 //!
 //! On Linux the host is one of the programs that can be the updater, for computers without a
 //! tray.
@@ -11,7 +11,12 @@
 use peet_update::worker::{self, Hooks, Worker};
 
 /// Starts the updater, if this copy is one that the host updates. It runs until dropped.
-pub fn spawn(automatic: bool) -> Option<Worker> {
+///
+/// `launch`: starts a program in a session.
+pub fn spawn(
+    automatic: bool,
+    #[cfg(windows)] launch: fn(u32, &std::path::Path) -> anyhow::Result<()>,
+) -> Option<Worker> {
     let ours = if cfg!(windows) {
         peet_update::Scope::Machine
     } else {
@@ -29,6 +34,8 @@ pub fn spawn(automatic: bool) -> Option<Worker> {
             let installation = installation.clone();
             move || windows::close_trays(&installation)
         }),
+        #[cfg(windows)]
+        still_here: Box::new(move || windows::start_trays(launch)),
         ..Hooks::default()
     };
     worker::spawn(installation, hooks)
@@ -37,7 +44,7 @@ pub fn spawn(automatic: bool) -> Option<Worker> {
 }
 
 #[cfg(windows)]
-pub use windows::after_start;
+pub use windows::start_trays;
 
 #[cfg(windows)]
 mod windows {
@@ -46,7 +53,7 @@ mod windows {
 
     use anyhow::Result;
     use peet_update::store::Store;
-    use peet_update::{Installation, Scope, Status, CLOSED_TRAYS};
+    use peet_update::{closed_trays, Installation, Scope, Status};
 
     /// How long trays get to quit (they read the report every 2 s) before the installer closes
     /// whatever is left.
@@ -62,7 +69,10 @@ mod windows {
 
     /// Notes the sessions with a tray and waits for the trays to quit.
     pub fn close_trays(installation: &Installation) {
-        let path = Store::of(installation).staging().join(CLOSED_TRAYS);
+        let path = closed_trays(&Store::of(installation));
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let written = serde_json::to_vec(&trays(installation))
             .map_err(anyhow::Error::from)
             .and_then(|text| Ok(std::fs::write(&path, text)?));
@@ -75,15 +85,15 @@ mod windows {
         }
     }
 
-    /// Run once the service is up: starts the trays an update closed, in the sessions they ran
+    /// Run once the service is up, and when an update did not happen: starts the trays an update closed, in the sessions they ran
     /// in.
-    pub fn after_start(launch: impl Fn(u32, &Path) -> Result<()>) {
+    pub fn start_trays(launch: impl Fn(u32, &Path) -> Result<()>) {
         let Some(installation) = peet_update::installation().filter(|i| i.scope == Scope::Machine)
         else {
             return;
         };
         let store = Store::of(&installation);
-        let path = store.staging().join(CLOSED_TRAYS);
+        let path = closed_trays(&store);
         let Ok(text) = std::fs::read(&path) else {
             return;
         };
@@ -92,7 +102,7 @@ mod windows {
             return;
         };
         // It still says that an update is being installed, and trays quit when they read that.
-        if let Err(err) = store.set_report(&Status::Unknown) {
+        if let Err(err) = store.set_report(&Status::Unknown, None) {
             tracing::warn!("{err:#}");
         }
         let tray = peet_update::program(&installation, "peet-tray");

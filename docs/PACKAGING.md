@@ -144,9 +144,14 @@ Windows computer it is the service. The updater:
   now" in the tray or the viewer does it.
 
 The other programs read its report and leave requests for it in files, so they show the same
-wherever it runs (`crates/peet-update/src/store.rs` lists the files). In a copy for everyone the
-folder is writable only for administrators: changing the channel or "Install now" shows a UAC
-prompt, and automatic installs are `[update] automatic` in the service's host.toml.
+wherever it runs (`crates/peet-update/src/store.rs` lists the files).
+
+In a copy for everyone those files are writable only for administrators, so changing a setting or
+"Install now" shows a UAC prompt; the service then does the work. Until someone chooses in PeetConnect,
+automatic installs follow `[update] automatic` in the service's host.toml. Without the service
+nothing updates by itself, but "Install now" and an administrator's `peet update` work. The download and
+everything else that gets run is in `updates` in the program's own folder, not in `%ProgramData%`,
+where any user could have made the folder first.
 
 `peet update` checks and installs at once, whatever is in use. `--check` only reports, and
 `--channel` and `--automatic on|off` change the settings.
@@ -169,8 +174,14 @@ it closes.
 
 It goes back when a program does not start or report the new version, or when a host that ran
 before is not there with the new version within 90 seconds, or not still there ten seconds later.
-A version that did not work is not tried again by itself on that computer; the next one is. The
-log is `apply.log` in the `updates` folder.
+A version that did not work is not tried again by itself on that computer; the next one is. If
+installing itself fails (a full disk, say), it is tried again after six hours, three times in all.
+
+From before the first change until the outcome is known there is an `unfinished.json`. If the power
+goes in between, the next tray, viewer or host to start has the update finished: checked, or undone.
+If none of them starts any more, install the download or run the installer again.
+
+The log is `apply.log` in the `updates` folder.
 
 What it cannot see: a host that runs but does not stream. That needs someone to connect.
 
@@ -189,6 +200,8 @@ What it cannot see: a host that runs but does not stream. That needs someone to 
 
 The paths of the programs never change, because earlier Plasma 6 releases match a program to its
 menu entry by path before they let it capture the screen. `peet setup --remove` removes it all.
+Programs of the same name that were in `~/.local/bin` before are kept as `peet.old1` and so on, and an
+update leaves alone what somebody put there since.
 
 FFmpeg is in `lib/`, because its major version differs between distributions. It is built by
 `packaging/linux/build-ffmpeg.sh` under the LGPL with only what PeetConnect uses, and its source is
@@ -212,7 +225,7 @@ that encodes H.264. A build against a distribution's FFmpeg also uses that one's
 and zip on Windows and the download on Linux, signs one manifest, attests the builds'
 provenance, and publishes. For a stable tag it also builds the broker's image.
 
-`scripts/test-installer.ps1` (install, update, a bad update, uninstall) and
+`scripts/test-installer.ps1` (install, update, a bad update, half an update, uninstall) and
 `scripts/test-linux-download.sh` (install on a bare Debian, run, remove) run on every pull request.
 
 To try the updater against a local server, build with the public key of a key pair of your own in

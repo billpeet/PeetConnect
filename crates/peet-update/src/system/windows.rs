@@ -30,7 +30,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::{download, Channel, Installation, Offered, Scope, Verified, VERSION};
+use crate::store::Store;
+use crate::{Installation, Scope, Verified, VERSION};
 
 /// Inno Setup's uninstall key for our AppId (packaging/peetconnect.iss).
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{0E61BA3A-C989-4990-BA9E-BBDF1304BDDD}_is1";
@@ -48,7 +49,10 @@ pub fn installation() -> Option<Installation> {
     .find_map(|(scope, root)| {
         let location = read_string(root, UNINSTALL_KEY, "InstallLocation")?;
         let dir = fs::canonicalize(location.trim_end_matches('\\')).ok()?;
-        same_path(&dir, &here).then_some(Installation { scope, dir })
+        same_path(&dir, &here).then(|| Installation {
+            scope,
+            dir: plain(&dir),
+        })
     })
 }
 
@@ -73,6 +77,15 @@ fn read_string(root: HKEY, key: &str, value: &str) -> Option<String> {
     .ok()?;
     let len = (size as usize / 2).saturating_sub(1);
     Some(String::from_utf16_lossy(&buffer[..len.min(buffer.len())]))
+}
+
+/// Without the `\\?\` that canonical paths start with, which not every program takes.
+fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.into(),
+        _ => path.to_path_buf(),
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -167,9 +180,11 @@ fn image_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Files of an update that is being installed, in the staging folder: the sessions whose tray
-/// the service closed for it, to start them again afterwards.
-pub const CLOSED_TRAYS: &str = "relaunch-trays.json";
+/// The sessions whose tray the service closed for an update, to start them again afterwards.
+/// Versions up to 0.5.0 wrote it here too, before they installed this one.
+pub fn closed_trays(store: &Store) -> PathBuf {
+    store.dir().join("updates").join("relaunch-trays.json")
+}
 
 /// The version that starts from now on: this one. Windows does not let go of the file of a
 /// running program.
@@ -344,26 +359,11 @@ pub(crate) fn detach(command: &mut Command) -> Result<()> {
         .with_context(|| format!("starting {}", command.get_program().to_string_lossy()))
 }
 
-/// Runs a program as administrator, after a UAC prompt. Declining it just does nothing.
-pub fn run_elevated(program: &Path, args: &str) {
-    let (program, args) = (HSTRING::from(program.as_os_str()), HSTRING::from(args));
+/// Runs `peet update` as administrator, after a UAC prompt, for a copy that is installed for
+/// everyone. Declining it just does nothing.
+pub fn update_elevated(installation: &Installation, args: &str) {
+    let program = HSTRING::from(program(installation, "peet").as_os_str());
+    let args = HSTRING::from(format!("update --elevated {args}"));
     // SAFETY: plain shell call with valid NUL-terminated strings.
     let _ = unsafe { ShellExecuteW(None, w!("runas"), &program, &args, None, SW_SHOWNORMAL) };
-}
-
-/// Updates a copy for everyone on behalf of a user: downloads as that user and starts the
-/// installer, which asks for administrator rights. Returns the version, or `None` when there is
-/// nothing newer.
-pub fn install_for_everyone(
-    channel: Channel,
-    progress: impl FnMut(u64) -> bool,
-) -> Result<Option<String>> {
-    let Offered::Update(manifest) = download::check(VERSION, channel)? else {
-        return Ok(None);
-    };
-    let staging = std::env::temp_dir().join("PeetConnect-updates");
-    let package = download::download(&manifest, &staging, progress)?;
-    let log = staging.join("install.log");
-    detach(&mut installer(&package, Scope::Machine, false, &log))?;
-    Ok(Some(manifest.version))
 }

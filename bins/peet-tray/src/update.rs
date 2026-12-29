@@ -19,6 +19,8 @@ use crate::link::Shared;
 
 /// How often to look at the updater's report.
 const POLL: Duration = Duration::from_secs(2);
+/// How long a report that an update installs can be true.
+const INSTALLING_SECS: u64 = 10 * 60;
 
 #[derive(Debug)]
 pub struct Updates {
@@ -93,18 +95,7 @@ impl Updates {
     pub fn install(&self) -> Result<()> {
         #[cfg(windows)]
         if !self.own() {
-            let channel = self.settings().channel();
-            let shared = self.shared.clone();
-            std::thread::spawn(move || {
-                if let Err(err) = peet_update::install_for_everyone(channel, |_| true) {
-                    log(&format!("could not update: {err:#}"));
-                    shared
-                        .lock()
-                        .expect("shared poisoned")
-                        .update_notices
-                        .push(("PeetConnect could not update".into(), format!("{err:#}")));
-                }
-            });
+            peet_update::update_elevated(&self.installation, "");
             return Ok(());
         }
         self.store.request(Request::Install { viewer: false })
@@ -117,9 +108,9 @@ impl Updates {
     pub fn set_channel(&self, channel: Channel) -> Result<()> {
         #[cfg(windows)]
         if !self.own() {
-            peet_update::run_elevated(
-                &peet_update::program(&self.installation, "peet"),
-                &format!("update --check --channel {}", channel.name()),
+            peet_update::update_elevated(
+                &self.installation,
+                &format!("--check --channel {}", channel.name()),
             );
             return Ok(());
         }
@@ -151,7 +142,9 @@ impl Watch {
             // Only from the version that is running: the last word of the one before was that
             // it installs this one.
             let current = report.current == VERSION;
+            // One that is older stopped halfway, and may never be finished.
             let quit = current
+                && peet_update::now_unix().saturating_sub(report.at) < INSTALLING_SECS
                 && self.installation.scope == Scope::Machine
                 && matches!(report.status, Status::Installing { .. });
             let replaced = peet_update::installed_version(&self.installation) != VERSION;
