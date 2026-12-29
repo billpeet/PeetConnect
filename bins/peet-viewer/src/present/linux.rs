@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use glow::HasContext as _;
@@ -14,6 +16,7 @@ use peet_codec::linux::{DecodedFrame, FfmpegDecoder};
 use peet_codec::CodecError;
 use peet_proto::SourceId;
 use wayland_backend::client::{Backend, ObjectId};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
@@ -27,7 +30,7 @@ use wayland_protocols::wp::viewporter::client::{
 use super::{layout, tiles, Edges, Placement, SharedPlacement, SharedTiles, View};
 
 /// The GPUI window: its `wl_display` and `wl_surface` pointers, as numbers so that threads can
-/// pass them around. Valid until the window closes, which a session does not outlive.
+/// pass them around. Valid until the window closes; whoever uses them holds a [`Pass`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeWindow {
     pub display: usize,
@@ -35,6 +38,51 @@ pub struct NativeWindow {
 }
 
 pub type Decoder = FfmpegDecoder;
+
+/// Sends what is queued. When the compositor is too busy to take it all, the rest goes with the
+/// next flush: the window makes one for every frame.
+fn flush(connection: &Connection) -> Result<()> {
+    match connection.flush() {
+        Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        done => Ok(done?),
+    }
+}
+
+/// Whether the window is closing, and how many surfaces are attached to it.
+static WINDOW: (Mutex<(bool, usize)>, Condvar) = (Mutex::new((false, 0)), Condvar::new());
+
+/// Permission to use the window's pointers. [`close_window`] waits until all are given back.
+struct Pass;
+
+impl Pass {
+    fn take() -> Result<Self> {
+        let mut window = WINDOW.0.lock().expect("window poisoned");
+        anyhow::ensure!(!window.0, "the window is closing");
+        window.1 += 1;
+        Ok(Self)
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        if let Ok(mut window) = WINDOW.0.lock() {
+            window.1 -= 1;
+        }
+        WINDOW.1.notify_all();
+    }
+}
+
+/// Call before the window goes away, after telling its session to quit. Returns whether nothing
+/// uses the window any more; if false, `patience` ran out and it must not be destroyed.
+pub fn close_window(patience: Duration) -> bool {
+    let mut window = WINDOW.0.lock().expect("window poisoned");
+    window.0 = true;
+    let (window, _) = WINDOW
+        .1
+        .wait_timeout_while(window, patience, |w| w.1 > 0)
+        .expect("window poisoned");
+    window.1 == 0
+}
 
 /// The video processor on a GPU can turn out unable to take a stream only once it sees it.
 /// After this many failures decoding moves to the CPU.
@@ -77,10 +125,13 @@ struct Canvas {
     surface: WlSurface,
     queue: EventQueue<Events>,
     connection: Connection,
+    /// Last, so that everything above is gone when it is given back.
+    _pass: Pass,
 }
 
 impl Canvas {
     fn new(window: NativeWindow) -> Result<Self> {
+        let pass = Pass::take()?;
         let (display, parent) = (window.display as *mut c_void, window.surface as *mut c_void);
         // SAFETY: the pointers come from GPUI's live window (see `NativeWindow`).
         let backend = unsafe { Backend::from_foreign_display(display.cast()) };
@@ -107,7 +158,7 @@ impl Canvas {
         // Pictures appear as they are committed rather than with the parent's next frame.
         subsurface.set_desync();
         let viewport = viewporter.get_viewport(&surface, &qh, ());
-        connection.flush()?;
+        flush(&connection)?;
 
         let egl = Egl::new(egl::Static);
         // SAFETY: a live wl_display, which EGL recognises as such.
@@ -154,6 +205,7 @@ impl Canvas {
             surface,
             queue,
             connection,
+            _pass: pass,
         })
     }
 
@@ -172,7 +224,7 @@ impl Canvas {
         // GPUI reads the connection; the events for our queue (which output the surface is
         // on) pile up unless taken.
         self.queue.dispatch_pending(&mut Events)?;
-        self.connection.flush()?;
+        flush(&self.connection)?;
         Ok(())
     }
 }

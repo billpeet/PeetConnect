@@ -45,8 +45,15 @@ pub fn install(cli: &Cli) -> Result<()> {
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT])?;
     systemctl(&["restart", UNIT])?;
+    // Installed over SSH, say. Its condition kept it from starting without a desktop.
+    let running = systemctl(&["is-active", "--quiet", UNIT]).is_ok();
+    let when = if running {
+        "it runs now and whenever you sign in"
+    } else {
+        "it starts when you next sign in to the desktop"
+    };
     println!(
-        "Installed {UNIT}: it runs now and whenever you sign in.\n\
+        "Installed {UNIT}: {when}.\n\
          Status: systemctl --user status {UNIT}\n\
          Log:    journalctl --user -u {UNIT}\n\
          Settings: {}",
@@ -79,6 +86,7 @@ Description=PeetConnect host
 Documentation=https://github.com/billpeet/peetconnect
 PartOf=graphical-session.target
 After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 ExecStart={command}

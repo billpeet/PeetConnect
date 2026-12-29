@@ -6,6 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use peet_proto::Rect;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
 use wayland_client::{
@@ -104,6 +106,7 @@ const STATE_SKIP_TASKBAR: u32 = 0x1000;
 
 struct OutputEntry {
     output: wl_output::WlOutput,
+    xdg: Option<ZxdgOutputV1>,
     dpms: Option<OrgKdeKwinDpms>,
     /// `None` until reported.
     powered: Option<bool>,
@@ -267,7 +270,7 @@ impl Desktop {
     }
 
     pub(crate) fn flush(&self) -> Result<(), Error> {
-        self.conn.flush().map_err(|e| Error::Lost(e.to_string()))
+        flush(&self.conn)
     }
 
     /// Whether the compositor lets us show and control this desktop. The error names the first
@@ -401,12 +404,12 @@ impl Desktop {
     /// A virtual input device. Each caller gets its own, so the keys it holds are its own.
     pub fn fake_input(self: &Arc<Self>) -> Result<FakeInput, Error> {
         self.keep_input_present()?;
-        let proxy = self.input_device()?;
-        self.flush()?;
-        Ok(FakeInput {
-            proxy,
+        let device = FakeInput {
+            proxy: self.input_device()?,
             desktop: self.clone(),
-        })
+        };
+        self.flush()?;
+        Ok(device)
     }
 
     /// Plugs in a virtual input device that stays for as long as this connection does.
@@ -436,6 +439,35 @@ impl Desktop {
             "remote control of this computer".into(),
         );
         Ok(proxy)
+    }
+}
+
+/// How long to wait for a compositor that is too busy to read what we send.
+const FLUSH_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Sends what is queued. A full socket only means that the compositor is busy, during a mode
+/// change say, and what did not fit stays queued.
+fn flush(conn: &Connection) -> Result<(), Error> {
+    let deadline = Instant::now() + FLUSH_PATIENCE;
+    loop {
+        match conn.flush() {
+            Ok(()) => return Ok(()),
+            Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(Error::Lost(err.to_string())),
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // The next flush sends it.
+            tracing::warn!("the compositor is not reading its messages");
+            return Ok(());
+        }
+        let backend = conn.backend();
+        let mut fds = [PollFd::from_borrowed_fd(backend.poll_fd(), PollFlags::OUT)];
+        let left = Timespec::try_from(left).expect("a few seconds");
+        match poll(&mut fds, Some(&left)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(Error::Lost(err.to_string())),
+        }
     }
 }
 
@@ -564,7 +596,7 @@ impl Screencast {
 impl Drop for Screencast {
     fn drop(&mut self) {
         self.proxy.close();
-        let _ = self.conn.flush();
+        let _ = flush(&self.conn);
     }
 }
 
@@ -632,14 +664,16 @@ impl Events {
         qh: &QueueHandle<Self>,
     ) {
         let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, name);
-        if let Some(manager) = &self.xdg_output {
-            manager.get_xdg_output(&output, qh, name);
-        }
+        let xdg = self
+            .xdg_output
+            .as_ref()
+            .map(|m| m.get_xdg_output(&output, qh, name));
         let dpms = self.dpms.as_ref().map(|m| m.get(&output, qh, name));
         self.shared.lock().outputs.insert(
             name,
             OutputEntry {
                 output,
+                xdg,
                 dpms,
                 powered: None,
                 name: String::new(),
@@ -684,6 +718,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Events {
             }
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(gone) = events.shared.lock().outputs.remove(&name) {
+                    if let Some(xdg) = gone.xdg {
+                        xdg.destroy();
+                    }
+                    if let Some(dpms) = gone.dpms {
+                        dpms.release();
+                    }
                     if gone.output.version() >= 3 {
                         gone.output.release();
                     }
@@ -951,7 +991,7 @@ delegate_noop!(Events: ExtDataControlManagerV1);
 
 #[cfg(test)]
 mod tests {
-    use super::window_id;
+    use super::*;
 
     #[test]
     fn window_ids_come_from_the_uuid() {
@@ -959,5 +999,36 @@ mod tests {
             window_id("{0123abcd-4567-89ef-0000-111122223333}"),
             0x0123_abcd_4567_89ef
         );
+    }
+
+    struct Ignore;
+    wayland_client::delegate_noop!(Ignore: ignore wayland_client::protocol::wl_callback::WlCallback);
+
+    #[test]
+    fn a_busy_compositor_loses_nothing() {
+        use std::io::Read as _;
+        const REQUESTS: usize = 3000;
+        const SIZE: usize = 12; // of a wl_display.sync
+        let (ours, mut compositor) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(ours).unwrap();
+        let queue = conn.new_event_queue::<Ignore>();
+        let reader = std::thread::spawn(move || {
+            // By now the socket is full.
+            std::thread::sleep(Duration::from_millis(300));
+            let mut all = vec![0; REQUESTS * SIZE];
+            compositor.read_exact(&mut all).unwrap();
+            compositor
+        });
+        let start = Instant::now();
+        for _ in 0..REQUESTS {
+            conn.display().sync(&queue.handle(), ());
+            flush(&conn).unwrap();
+        }
+        let waited = start.elapsed();
+        assert!(waited > Duration::from_millis(200), "it was never busy");
+        let compositor = reader.join().unwrap();
+        drop(compositor);
+        conn.display().sync(&queue.handle(), ());
+        assert!(matches!(flush(&conn), Err(Error::Lost(_))));
     }
 }

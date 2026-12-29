@@ -166,17 +166,21 @@ impl Capturer {
             }
         }
         let result = self.stream.take(&mut self.frame, timeout);
-        if matches!(
-            result,
-            Err(CaptureError::Timeout | CaptureError::AccessLost)
-        ) {
+        // Whatever comes after the compositor's end has closed is not ours to show.
+        let closed = self.cast.closed();
+        if closed
+            || matches!(
+                result,
+                Err(CaptureError::Timeout | CaptureError::AccessLost)
+            )
+        {
             if self
                 .window
                 .is_some_and(|id| self.desktop.window(id).is_none())
             {
                 return Err(CaptureError::Closed);
             }
-            if self.cast.closed() {
+            if closed {
                 return Err(CaptureError::AccessLost);
             }
         }

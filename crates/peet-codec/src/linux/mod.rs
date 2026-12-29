@@ -22,6 +22,8 @@ pub struct FfmpegEncoder {
     width: u32,
     height: u32,
     key: bool,
+    /// Set when only opening it again changes the bitrate.
+    reopen: Option<Reopen>,
 }
 
 /// The C encoder, closed on drop.
@@ -110,6 +112,11 @@ impl FfmpegEncoder {
             width: config.width,
             height: config.height,
             key: false,
+            reopen: device.map(|device| Reopen {
+                name: name.to_string(),
+                device: Some(device.to_string()),
+                config: *config,
+            }),
         })
     }
 
@@ -144,10 +151,36 @@ impl FfmpegEncoder {
     }
 
     /// Changes the bitrate from the next frame on.
+    ///
+    /// A VA-API encoder keeps the rate it was opened with, so it is opened again, which costs a
+    /// keyframe. Changes under a quarter are not worth that.
     pub fn set_bitrate(&mut self, kbps: u32) {
+        if let Some(reopen) = &mut self.reopen {
+            let old = reopen.config.bitrate_kbps;
+            if kbps.abs_diff(old) < old / 4 {
+                return;
+            }
+            reopen.config.bitrate_kbps = kbps;
+            match Self::open_raw(&reopen.name, reopen.device.as_deref(), &reopen.config) {
+                Ok(raw) => self.raw = raw,
+                Err(err) => {
+                    reopen.config.bitrate_kbps = old;
+                    tracing::warn!(%err, kbps, "the encoder keeps its bitrate");
+                }
+            }
+            return;
+        }
         // SAFETY: `raw` is live.
         unsafe { ffmpeg::peet_encoder_set_bitrate(self.raw.0, i64::from(kbps) * 1000) };
     }
+}
+
+/// What it takes to open an encoder again, for those that cannot change their bitrate.
+#[derive(Debug)]
+struct Reopen {
+    name: String,
+    device: Option<String>,
+    config: EncoderConfig,
 }
 
 unsafe extern "C" fn collect(user: *mut c_void, data: *const u8, len: usize, key: c_int, pts: i64) {
@@ -414,6 +447,35 @@ mod tests {
             bitrate_kbps: 4000,
             keyframe_interval: 240,
         }
+    }
+
+    /// As with VA-API, which this machine may not have.
+    #[test]
+    fn an_encoder_with_a_fixed_rate_is_opened_again() {
+        let mut enc = FfmpegEncoder::open("libx264", None, &config()).unwrap();
+        enc.reopen = Some(Reopen {
+            name: "libx264".into(),
+            device: None,
+            config: config(),
+        });
+        let mut dec = FfmpegDecoder::open(None).unwrap();
+        let (pixels, stride) = solid([0, 0, 255]);
+        let mut keyframes = Vec::new();
+        for i in 0u64..6 {
+            match i {
+                2 => enc.set_bitrate(3500),
+                4 => enc.set_bitrate(2000),
+                _ => {}
+            }
+            let packets = enc.encode_bgra(&pixels, stride, i * 16_667).unwrap();
+            assert_eq!(packets.len(), 1);
+            if packets[0].keyframe {
+                keyframes.push(i);
+            }
+            let frames = dec.decode(&packets[0].data, packets[0].pts_us).unwrap();
+            assert_eq!(frames.len(), 1, "frame {i}");
+        }
+        assert_eq!(keyframes, [0, 4]);
     }
 
     /// Every frame comes straight back out, keyframes appear when asked for, and colours

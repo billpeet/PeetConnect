@@ -18,7 +18,7 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{Decoder, NativeWindow, Presenter};
+pub use linux::{close_window, Decoder, NativeWindow, Presenter};
 #[cfg(windows)]
 pub use windows::{Decoder, NativeWindow, Presenter};
 

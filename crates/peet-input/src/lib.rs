@@ -8,6 +8,9 @@
 
 pub mod keys;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use peet_proto::InputEvent;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +38,7 @@ mod windows;
 /// Injects synthetic input into the current desktop session.
 #[derive(Debug, Default)]
 pub struct Injector {
+    stop: Arc<AtomicBool>,
     #[cfg(windows)]
     inner: windows::WinInjector,
     #[cfg(target_os = "linux")]
@@ -46,16 +50,56 @@ impl Injector {
         Self::default()
     }
 
+    /// An injector that only lets go of keys and buttons once `stop` is set, even if that is in
+    /// the middle of a text.
+    pub fn until(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            ..Self::default()
+        }
+    }
+
     /// Applies one event. Mouse coordinates are host virtual-desktop pixels.
     pub fn inject(&mut self, event: &InputEvent) -> Result<(), InputError> {
+        if self.stop.load(Ordering::Relaxed) && !lets_go(event) {
+            return Ok(());
+        }
         #[cfg(any(windows, target_os = "linux"))]
         {
-            self.inner.inject(event)
+            self.inner.inject(event, &self.stop)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = event;
             Err(InputError::Unsupported)
         }
+    }
+}
+
+fn lets_go(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Key { pressed: false, .. } | InputEvent::MouseButton { pressed: false, .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_releases_pass_once_stopped() {
+        let key = |pressed| InputEvent::Key {
+            scancode: 0x1D,
+            extended: false,
+            pressed,
+        };
+        assert!(lets_go(&key(false)));
+        assert!(!lets_go(&key(true)));
+        assert!(!lets_go(&InputEvent::MouseMove { x: 1, y: 1 }));
+        // Nothing reaches the desktop, so this is safe to run anywhere.
+        let mut stopped = Injector::until(Arc::new(AtomicBool::new(true)));
+        let text = "not typed".to_string();
+        assert!(stopped.inject(&InputEvent::Text { text }).is_ok());
     }
 }

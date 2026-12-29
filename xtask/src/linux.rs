@@ -139,9 +139,13 @@ pub fn install(args: &[String]) -> Result<()> {
 
 pub fn uninstall(args: &[String]) -> Result<()> {
     let options = Options::parse(args)?;
-    let unit = std::env::home_dir()
-        .context("no home folder")?
-        .join(".config/systemd/user/peetconnect-host.service");
+    let config = match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => std::env::home_dir()
+            .context("no home folder")?
+            .join(".config"),
+    };
+    let unit = config.join("systemd/user/peetconnect-host.service");
     let host = options.prefix.join("bin/peet-host");
     if options.destdir.is_none()
         && fs::read_to_string(&unit).is_ok_and(|text| text.contains(&*host.to_string_lossy()))
@@ -151,7 +155,16 @@ pub fn uninstall(args: &[String]) -> Result<()> {
             host.display()
         );
     }
-    for file in options.files() {
+    let mut files = options.files();
+    // The tray's entry for starting at sign-in, if it starts this tray.
+    let autostart = config.join("autostart/peetconnect-tray.desktop");
+    let tray = options.prefix.join("bin/peet-tray");
+    if options.destdir.is_none()
+        && fs::read_to_string(&autostart).is_ok_and(|text| text.contains(&*tray.to_string_lossy()))
+    {
+        files.push(autostart);
+    }
+    for file in files {
         match fs::remove_file(&file) {
             Ok(()) => println!("removed {}", file.display()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

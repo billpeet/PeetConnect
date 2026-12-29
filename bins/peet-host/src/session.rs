@@ -8,7 +8,7 @@
 //! later without asking.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use crate::auth::{Authoriser, Denied, Identity};
 use crate::config::HostConfig;
 use crate::control::{Ask, ControlHub, ACCESS_TIMEOUT_SECS};
 use crate::stream::{Source, StreamParams, VideoStream};
-use crate::turns::{Turn, INPUT};
+use crate::turns::{Pointer, Turn, INPUT};
 
 /// Shared across sessions.
 #[derive(Debug)]
@@ -42,6 +42,9 @@ pub struct HostState {
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long input waits for a window to come to the front.
+const FOCUS_PATIENCE: Duration = Duration::from_secs(2);
 
 pub async fn run(state: Arc<HostState>, connection: Connection) {
     let remote = connection.path();
@@ -187,6 +190,16 @@ enum Paired {
     Gone,
 }
 
+/// Whether the desktop is unlocked. Asking can block, on Linux for as long as the screen locker
+/// takes, and an unknown device must not hold up the host with it.
+async fn somebody_is_here() -> bool {
+    let unlocked = tokio::task::spawn_blocking(crate::desktop::unlocked);
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), unlocked).await,
+        Ok(Ok(true))
+    )
+}
+
 /// Offers an unknown device off the tailnet the ways in that are open, and runs the one it
 /// picks.
 async fn pair(
@@ -207,8 +220,8 @@ async fn pair(
     }
     let can_accept = broker.accept_prompt
         && state.hub.can_ask()
-        && crate::desktop::unlocked()
-        && state.auth.failures.prompt_allowed();
+        && state.auth.failures.prompt_allowed()
+        && somebody_is_here().await;
     let mut methods = Vec::new();
     if broker.password.is_some() {
         methods.push(AuthMethod::Password);
@@ -414,7 +427,7 @@ async fn control_loop(
     mut send: FramedSend,
     mut recv: FramedRecv,
     mut monitors: Vec<MonitorDesc>,
-    kick: &tokio::sync::Notify,
+    kick: &crate::control::Kick,
 ) -> Result<&'static str> {
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<ControlMessage>(256);
     let mut streams: HashMap<SourceId, VideoStream> = HashMap::new();
@@ -431,11 +444,12 @@ async fn control_loop(
         connection.clone(),
         session_id,
         state.config.follow_desktop,
+        kick.revoked.clone(),
     ));
     // Clipboard sync: a watcher pushes local changes to the viewer; `last_set` remembers what
     // the viewer last wrote so its own text is not echoed straight back.
     let last_set: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
-    let watcher_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher_stop = Arc::new(AtomicBool::new(false));
     {
         let tx = ctl_tx.clone();
         let last_set = last_set.clone();
@@ -469,7 +483,9 @@ async fn control_loop(
                     ControlMessage::Pong { .. } => {}
                     ControlMessage::SetStream { source, enabled, max_fps, max_bitrate_kbps } => {
                         // Window streams end on their own when the window closes.
-                        streams.retain(|_, s| !s.finished());
+                        // Monitor streams stay on record, to be started again when the
+                        // monitors return.
+                        streams.retain(|id, s| matches!(id, SourceId::Monitor(_)) || !s.finished());
                         if !enabled {
                             if streams.remove(&source).is_some() {
                                 tracing::info!(session = session_id.0, %source, "stream disabled");
@@ -502,7 +518,7 @@ async fn control_loop(
                             window_popups: state.config.window_popups,
                             window_crop: state.config.window_crop,
                         };
-                        if streams.get(&source).is_some_and(|s| s.params.fps == params.fps && s.params.bitrate_kbps == params.bitrate_kbps) {
+                        if streams.get(&source).is_some_and(|s| !s.finished() && s.params.fps == params.fps && s.params.bitrate_kbps == params.bitrate_kbps) {
                             streams[&source].request_keyframe();
                             continue;
                         }
@@ -535,13 +551,7 @@ async fn control_loop(
                         let follow_desktop = state.config.follow_desktop;
                         // Focus decides where typing goes, so it takes a turn like a key does.
                         let turn = INPUT.take();
-                        tokio::task::spawn_blocking(move || {
-                            turn.wait();
-                            let _desktop = follow_desktop.then(crate::desktop::attach_input_desktop).flatten();
-                            if let Err(err) = crate::window::focus(window.0) {
-                                tracing::info!(window = window.0, %err, "focus failed");
-                            }
-                        });
+                        tokio::spawn(focus_window(window.0, turn, follow_desktop, kick.revoked.clone()));
                     }
                     ControlMessage::ResizeWindow { window, width, height } => {
                         tokio::task::spawn_blocking(move || {
@@ -642,7 +652,7 @@ async fn control_loop(
                     }
                 }
             }
-            () = kick.notified() => {
+            () = kick.requested() => {
                 drop(streams);
                 send.send(&ControlMessage::Disconnect {
                     reason: "disconnected by the person at the host".into(),
@@ -661,7 +671,7 @@ async fn control_loop(
 }
 
 /// Sets the flag when dropped, so the watcher thread exits with the control loop.
-struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+struct StopOnDrop(Arc<AtomicBool>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -674,7 +684,7 @@ impl Drop for StopOnDrop {
 fn clipboard_watcher(
     tx: &mpsc::Sender<ControlMessage>,
     last_set: &std::sync::Mutex<Option<String>>,
-    stop: &std::sync::atomic::AtomicBool,
+    stop: &AtomicBool,
 ) {
     let mut seen = crate::clipboard::sequence_number();
     while !stop.load(Ordering::Relaxed) {
@@ -704,15 +714,58 @@ fn clipboard_watcher(
     }
 }
 
+/// Brings a window to the front in its turn. A window that hangs can hold that up, so the turn
+/// ends after [`FOCUS_PATIENCE`] whatever happens, and everybody else's input goes on.
+async fn focus_window(
+    id: u64,
+    turn: Turn<'static>,
+    follow_desktop: bool,
+    revoked: Arc<AtomicBool>,
+) {
+    let waited = tokio::task::spawn_blocking(move || {
+        turn.wait();
+        turn
+    });
+    let Ok(_turn) = waited.await else { return };
+    if revoked.load(Ordering::Relaxed) {
+        return;
+    }
+    let focus = tokio::task::spawn_blocking(move || {
+        let _desktop = follow_desktop
+            .then(crate::desktop::attach_input_desktop)
+            .flatten();
+        crate::window::focus(id)
+    });
+    match tokio::time::timeout(FOCUS_PATIENCE, focus).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => tracing::info!(window = id, %err, "focus failed"),
+        Ok(Err(err)) => tracing::warn!(window = id, %err, "focus failed"),
+        Err(_) => tracing::warn!(
+            window = id,
+            "the window does not come to the front; going on"
+        ),
+    }
+}
+
 /// Input arrives on its own stream. Each stream gets a task that injects every event into the
 /// interactive desktop. Injection runs on a dedicated blocking thread so a slow
 /// FFI call never stalls the async runtime, and so every event for a stream keeps the same
 /// desktop attachment.
-async fn accept_input_streams(connection: Connection, session_id: SessionId, follow_desktop: bool) {
+async fn accept_input_streams(
+    connection: Connection,
+    session_id: SessionId,
+    follow_desktop: bool,
+    revoked: Arc<AtomicBool>,
+) {
     loop {
         match peet_transport::accept_uni(&connection).await {
             Ok((StreamKind::Input, recv)) => {
-                tokio::spawn(inject_input_stream(recv, session_id, follow_desktop));
+                tokio::spawn(inject_input_stream(
+                    recv,
+                    session_id,
+                    follow_desktop,
+                    revoked.clone(),
+                ));
             }
             Ok((kind, _)) => tracing::debug!(session = session_id.0, ?kind, "unexpected stream"),
             Err(TransportError::Connection(_)) => break,
@@ -724,8 +777,14 @@ async fn accept_input_streams(connection: Connection, session_id: SessionId, fol
     }
 }
 
-/// Reads input events off one stream and feeds them to a blocking injector thread.
-async fn inject_input_stream(mut recv: FramedRecv, session_id: SessionId, follow_desktop: bool) {
+/// Reads input events off one stream and feeds them to a blocking injector thread. A session
+/// that just ends still has its input typed out; one that is `revoked` does not.
+async fn inject_input_stream(
+    mut recv: FramedRecv,
+    session_id: SessionId,
+    follow_desktop: bool,
+    revoked: Arc<AtomicBool>,
+) {
     // A bounded channel bridges async reads to the synchronous injector thread. Input is tiny,
     // so a shallow queue keeps latency low while absorbing short stalls. Each event joins the
     // queue for the desktop (see [`crate::turns`]) as it arrives.
@@ -736,14 +795,15 @@ async fn inject_input_stream(mut recv: FramedRecv, session_id: SessionId, follow
         let _desktop = follow_desktop
             .then(crate::desktop::attach_input_desktop)
             .flatten();
-        let mut injector = peet_input::Injector::new();
+        let mut injector = peet_input::Injector::until(revoked);
+        let mut pointer = Pointer::default();
         let mut count: u64 = 0;
         let mut failed: u64 = 0;
         while let Some((event, turn)) = rx.blocking_recv() {
             if let Some(turn) = &turn {
                 turn.wait();
             }
-            if let Err(err) = injector.inject(&event) {
+            if let Err(err) = pointer.inject(event, |event| injector.inject(event)) {
                 // Say so once per stream: a host that sees but cannot control is otherwise silent.
                 if failed == 0 {
                     tracing::warn!(session = session_id.0, %err, "input injection failed");

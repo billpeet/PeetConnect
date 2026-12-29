@@ -16,9 +16,13 @@ use peet_wayland::Desktop;
 const POLL: Duration = Duration::from_millis(250);
 
 pub struct LocalClipboard {
-    copied: Arc<Mutex<Option<String>>>,
+    copied: Arc<Mutex<Option<Copied>>>,
     write: Sender<String>,
+    since: Since,
 }
+
+/// Text and the clipboard change it was read at.
+type Copied = (u32, String);
 
 impl LocalClipboard {
     /// `None` when the compositor does not let us; use GPUI's clipboard then.
@@ -28,7 +32,7 @@ impl LocalClipboard {
             return None;
         }
         let (write, writes) = channel::<String>();
-        let copied: Arc<Mutex<Option<String>>> = Arc::default();
+        let copied: Arc<Mutex<Option<Copied>>> = Arc::default();
         let found = copied.clone();
         std::thread::Builder::new()
             .name("clipboard".into())
@@ -55,20 +59,69 @@ impl LocalClipboard {
                     }
                     seen = changes;
                     if let Ok(Some(text)) = desktop.clipboard_text() {
-                        *found.lock().expect("clipboard poisoned") = Some(text);
+                        *found.lock().expect("clipboard poisoned") = Some((changes, text));
                     }
                 }
             })
             .ok()?;
-        Some(Self { copied, write })
+        Some(Self {
+            copied,
+            write,
+            since: Since::default(),
+        })
     }
 
-    /// Text copied since the last call.
-    pub fn take_copied(&self) -> Option<String> {
-        self.copied.lock().expect("clipboard poisoned").take()
+    /// Text copied since the last call, if that was during the current connection.
+    pub fn take_copied(&mut self, connected: bool) -> Option<String> {
+        let changes = || Desktop::get().map_or(0, |d| d.clipboard_changes());
+        self.since.update(connected, changes);
+        let copied = self.copied.lock().expect("clipboard poisoned").take()?;
+        self.since.admits(copied)
     }
 
     pub fn set(&self, text: String) {
         let _ = self.write.send(text);
+    }
+}
+
+/// Where the clipboard stood when the connection was made. Reading takes time, so text copied
+/// before it can turn up after it, and that is not the host's business.
+#[derive(Default)]
+struct Since(Option<u32>);
+
+impl Since {
+    fn update(&mut self, connected: bool, changes: impl FnOnce() -> u32) {
+        if !connected {
+            self.0 = None;
+        } else if self.0.is_none() {
+            self.0 = Some(changes());
+        }
+    }
+
+    fn admits(&self, (change, text): Copied) -> Option<String> {
+        self.0.is_some_and(|since| change > since).then_some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_text_copied_during_the_connection_is_shared() {
+        let mut since = Since::default();
+        let copied = |change| (change, "text".to_string());
+        since.update(false, || 5);
+        assert_eq!(since.admits(copied(5)), None);
+        // Copied just before connecting, read just after.
+        since.update(true, || 6);
+        assert_eq!(since.admits(copied(6)), None);
+        since.update(true, || 7);
+        assert!(since.admits(copied(7)).is_some());
+        // The same across a reconnect.
+        since.update(false, || 8);
+        since.update(true, || 9);
+        assert_eq!(since.admits(copied(9)), None);
+        assert!(since.admits(copied(10)).is_some());
     }
 }

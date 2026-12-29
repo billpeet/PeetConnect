@@ -91,6 +91,14 @@ impl RemoteStatus {
             .collect()
     }
 
+    /// The current monitor's number in a new connection's list, where monitors may be numbered
+    /// differently.
+    fn same_monitor(&self, monitors: &[MonitorInfo]) -> Option<u32> {
+        let current = self.monitors.iter().find(|m| Some(m.id) == self.current)?;
+        let same = monitors.iter().find(|m| m.name == current.name)?;
+        Some(same.id.0)
+    }
+
     /// Replaces the monitor list and returns the monitors whose streams are now needed. The
     /// host has already stopped the streams of monitors that are gone.
     fn replace_monitors(&mut self, monitors: Vec<MonitorInfo>) -> Vec<MonitorId> {
@@ -155,6 +163,8 @@ pub struct RemoteShared {
     pub refresh_windows: AtomicBool,
     /// When the shown window was last asked to come to the front.
     last_focus: Mutex<Option<Instant>>,
+    /// The user's limits for every stream: frames per second and kbit/s.
+    limits: Mutex<(Option<u16>, Option<u32>)>,
 }
 
 /// A window stream asks the host to bring its window forward before input, at most this often.
@@ -270,19 +280,19 @@ impl RemoteShared {
             disable
         };
         for previous in disable {
-            stream(&control, previous, false);
+            self.stream(&control, previous, false);
         }
         *self.last_focus.lock().expect("focus poisoned") = None;
-        stream(&control, SourceId::Window(window.id), true);
+        self.stream(&control, SourceId::Window(window.id), true);
     }
 
     /// Stops a shown window's stream, if any. Returns whether one was shown.
-    fn leave_window(control: &Control, status: &mut RemoteStatus) -> bool {
+    fn leave_window(&self, control: &Control, status: &mut RemoteStatus) -> bool {
         let Some(window) = status.window.take() else {
             return false;
         };
         if !status.window_closed {
-            stream(control, SourceId::Window(window.id), false);
+            self.stream(control, SourceId::Window(window.id), false);
         }
         status.window_closed = false;
         true
@@ -294,7 +304,7 @@ impl RemoteShared {
         let Some(control) = control else { return };
         let disable: Vec<MonitorId> = {
             let mut status = self.status.lock().expect("status poisoned");
-            let left_window = Self::leave_window(&control, &mut status);
+            let left_window = self.leave_window(&control, &mut status);
             if !left_window && !status.all_monitors && status.current == Some(monitor) {
                 return;
             }
@@ -322,9 +332,9 @@ impl RemoteShared {
             disable
         };
         for previous in disable {
-            stream(&control, SourceId::Monitor(previous), false);
+            self.stream(&control, SourceId::Monitor(previous), false);
         }
-        stream(&control, SourceId::Monitor(monitor), true);
+        self.stream(&control, SourceId::Monitor(monitor), true);
     }
 
     /// Takes the host's new monitor layout. A monitor on screen keeps its stream; one that
@@ -336,9 +346,29 @@ impl RemoteShared {
             .lock()
             .expect("status poisoned")
             .replace_monitors(monitors);
-        for monitor in start {
-            stream(control, SourceId::Monitor(monitor), true);
+        for view in self.status().views() {
+            // On Windows a picture that moves on screen is dropped until the next one comes,
+            // which a still monitor would not send by itself.
+            let new = start.iter().any(|&m| view.source == SourceId::Monitor(m));
+            if !new {
+                control.try_send(ControlMessage::RequestKeyframe {
+                    source: view.source,
+                });
+            }
         }
+        for monitor in start {
+            self.stream(control, SourceId::Monitor(monitor), true);
+        }
+    }
+
+    fn stream(&self, control: &Control, source: SourceId, enabled: bool) {
+        let (max_fps, max_bitrate_kbps) = *self.limits.lock().expect("limits poisoned");
+        control.try_send(ControlMessage::SetStream {
+            source,
+            enabled,
+            max_fps,
+            max_bitrate_kbps,
+        });
     }
 
     /// Shows every monitor at once.
@@ -347,7 +377,7 @@ impl RemoteShared {
         let Some(control) = control else { return };
         let monitors: Vec<MonitorId> = {
             let mut status = self.status.lock().expect("status poisoned");
-            let left_window = Self::leave_window(&control, &mut status);
+            let left_window = self.leave_window(&control, &mut status);
             if status.all_monitors && !left_window {
                 return;
             }
@@ -355,18 +385,9 @@ impl RemoteShared {
             status.monitors.iter().map(|m| m.id).collect()
         };
         for monitor in monitors {
-            stream(&control, SourceId::Monitor(monitor), true);
+            self.stream(&control, SourceId::Monitor(monitor), true);
         }
     }
-}
-
-fn stream(control: &Control, source: SourceId, enabled: bool) {
-    control.try_send(ControlMessage::SetStream {
-        source,
-        enabled,
-        max_fps: None,
-        max_bitrate_kbps: None,
-    });
 }
 
 /// Finds a window by hex or decimal id, or by case-insensitive title substring (front-most
@@ -535,11 +556,20 @@ async fn session(
     let session = result.with_context(|| format!("connecting to {target}"))?;
     let (info, control, mut events, guard) = session.split();
 
+    let limits = (
+        Some(u16::try_from(config.fps).unwrap_or(60)),
+        Some(config.bitrate_kbps),
+    );
+    *shared.limits.lock().expect("limits poisoned") = limits;
+
     // After a reconnect, go back to what the user was watching.
     let (wanted, all_monitors, mut window, first) = {
         let status = shared.status();
         (
-            status.current.map(|m| m.0).or(config.monitor),
+            match status.current {
+                Some(_) => status.same_monitor(&info.monitors),
+                None => config.monitor,
+            },
             status.all_monitors,
             status.window.clone().filter(|_| !status.window_closed),
             !status.connected && !status.reconnecting,
@@ -560,7 +590,7 @@ async fn session(
     let monitor = info
         .monitors
         .iter()
-        .find(|m| wanted.is_none_or(|id| m.id.0 == id) && (wanted.is_some() || m.primary))
+        .find(|m| wanted.map_or(m.primary, |id| m.id.0 == id))
         .or(info.monitors.first())
         .map(|m| m.id)
         .context("host reports no monitors")?;
@@ -591,14 +621,7 @@ async fn session(
         vec![monitor.into()]
     };
     for id in wanted_streams {
-        control
-            .set_stream(
-                id,
-                true,
-                Some(u16::try_from(config.fps).unwrap_or(60)),
-                Some(config.bitrate_kbps),
-            )
-            .await?;
+        control.set_stream(id, true, limits.0, limits.1).await?;
     }
 
     // A thumbnail shortly after connecting (once the desktop has settled), then now and then.
@@ -854,6 +877,10 @@ fn decode_loop(
     let mut next_frame = |presenter: &mut Presenter| -> Result<Option<VideoFrame>> {
         // Between pictures, keep up with the window: a still host sends nothing to redraw for.
         loop {
+            // The window may be about to go, whatever the network thread is waiting for.
+            if shared.quit.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             let wait = async { tokio::time::timeout(REDRAW_EVERY, frames.recv()).await };
             if let Ok(frame) = timer.block_on(wait) {
                 return Ok(frame);
@@ -1016,6 +1043,16 @@ mod tests {
         let start = status.replace_monitors(vec![monitor(2, false, 1280), monitor(0, true, 1920)]);
         assert_eq!(start, [MonitorId(0)]);
         assert_eq!(status.current, Some(MonitorId(0)));
+    }
+
+    #[test]
+    fn a_monitor_is_found_again_under_another_number() {
+        let status = showing(1);
+        let mut renumbered = vec![monitor(1, true, 1920), monitor(0, false, 1920)];
+        renumbered[0].name = "DP-0".into();
+        renumbered[1].name = "DP-1".into();
+        assert_eq!(status.same_monitor(&renumbered), Some(0));
+        assert_eq!(status.same_monitor(&renumbered[..1]), None);
     }
 
     #[test]

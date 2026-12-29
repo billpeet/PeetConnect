@@ -80,11 +80,20 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     if !enabled {
         return fs::remove_file(&path).with_context(|| format!("removing {}", path.display()));
     }
-    let exe = std::env::current_exe().context("locating this program")?;
+    let exe = installed(std::env::current_exe().context("locating this program")?);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     fs::write(&path, autostart_entry(&exe)).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Where a program is after an update replaced its file while it ran: Linux then adds a note to
+/// the path.
+fn installed(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(path) => path.into(),
+        None => exe,
+    }
 }
 
 fn autostart_entry(exe: &Path) -> String {
@@ -119,6 +128,10 @@ mod tests {
     fn autostart_entry_quotes_the_path() {
         assert!(autostart_entry(Path::new("/opt/My Apps/100%/peet-tray"))
             .contains("\nExec=\"/opt/My Apps/100%%/peet-tray\"\n"));
+        assert_eq!(
+            installed("/opt/peet-tray (deleted)".into()),
+            Path::new("/opt/peet-tray")
+        );
         assert_eq!(exec_word(Path::new("/a$b")), r#""/a\\$b""#);
     }
 }

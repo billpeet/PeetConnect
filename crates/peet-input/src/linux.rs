@@ -1,6 +1,7 @@
 //! Injection through KWin's fake input protocol.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use peet_proto::{InputEvent, MouseButton};
 use peet_wayland::{Desktop, FakeInput};
@@ -21,20 +22,20 @@ pub struct LinuxInjector {
 }
 
 impl LinuxInjector {
-    pub fn inject(&mut self, event: &InputEvent) -> Result<(), InputError> {
-        match self.apply(event) {
+    pub fn inject(&mut self, event: &InputEvent, stop: &AtomicBool) -> Result<(), InputError> {
+        match self.apply(event, stop) {
             // The compositor restarted. Nothing is pressed on the new one.
             Err(InputError::Compositor(peet_wayland::Error::Lost(_))) => {
                 self.device = None;
                 self.keys.clear();
                 self.buttons.clear();
-                self.apply(event)
+                self.apply(event, stop)
             }
             done => done,
         }
     }
 
-    fn apply(&mut self, event: &InputEvent) -> Result<(), InputError> {
+    fn apply(&mut self, event: &InputEvent, stop: &AtomicBool) -> Result<(), InputError> {
         let device = match &mut self.device {
             Some(device) => device,
             empty => empty.insert(Desktop::get()?.fake_input()?),
@@ -77,6 +78,9 @@ impl LinuxInjector {
                     return Err(InputError::NoText);
                 }
                 for keysym in text.chars().filter_map(keysym) {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     device.keysym(keysym, true)?;
                     device.keysym(keysym, false)?;
                     // Characters outside the keyboard layout each switch the keymap; give

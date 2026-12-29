@@ -195,7 +195,7 @@ fail:
 }
 
 void peet_encoder_set_bitrate(struct peet_encoder *e, int64_t bits_per_second) {
-    /* NVENC and x264 notice the change at the next frame; VA-API keeps its rate. */
+    /* NVENC and x264 notice the change at the next frame. VA-API does not. */
     set_rate(e->codec, bits_per_second);
 }
 

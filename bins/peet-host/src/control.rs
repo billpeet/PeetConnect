@@ -70,7 +70,7 @@ pub struct ControlHub {
 #[derive(Debug)]
 struct Live {
     info: SessionInfo,
-    kick: Arc<Notify>,
+    kick: Arc<Kick>,
 }
 
 impl ControlHub {
@@ -191,7 +191,7 @@ impl ControlHub {
                     session = live.info.id,
                     "ending the session of an unpaired device"
                 );
-                live.kick.notify_one();
+                live.kick.now();
             }
         }
     }
@@ -200,10 +200,10 @@ impl ControlHub {
         self.paused.load(Ordering::Relaxed)
     }
 
-    /// Records a new session and announces it. The returned `Notify` fires when someone at
-    /// the host asks for the session to end.
-    pub fn register(&self, info: SessionInfo) -> Arc<Notify> {
-        let kick = Arc::new(Notify::new());
+    /// Records a new session and announces it. The returned [`Kick`] fires when someone
+    /// at the host asks for the session to end.
+    pub fn register(&self, info: SessionInfo) -> Arc<Kick> {
+        let kick = Arc::new(Kick::default());
         self.sessions.lock().expect("sessions poisoned").insert(
             info.id,
             Live {
@@ -267,8 +267,27 @@ impl ControlHub {
         let sessions = self.sessions.lock().expect("sessions poisoned");
         if let Some(live) = sessions.get(&id) {
             tracing::info!(session = id, who = %live.info.describe(), "disconnect requested at the host");
-            live.kick.notify_one();
+            live.kick.now();
         }
+    }
+}
+
+/// Ends a session from the host's side.
+#[derive(Debug, Default)]
+pub struct Kick {
+    notify: Notify,
+    /// Set before the session hears of it, so that input still queued stops at once.
+    pub revoked: Arc<AtomicBool>,
+}
+
+impl Kick {
+    pub fn now(&self) {
+        self.revoked.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+
+    pub async fn requested(&self) {
+        self.notify.notified().await;
     }
 }
 

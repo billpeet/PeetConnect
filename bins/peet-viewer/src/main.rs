@@ -576,11 +576,6 @@ mod app {
         /// `name` is the discovered or saved name; the user's own name for the host, if any,
         /// is what the session shows.
         fn connect(&mut self, target: String, name: String) {
-            // Copied before this session: not the host's business.
-            #[cfg(target_os = "linux")]
-            if let Some(clipboard) = &self.clipboard {
-                clipboard.take_copied();
-            }
             let Some(native) = self.native else {
                 self.pending = Some((target, name));
                 return;
@@ -734,18 +729,17 @@ mod app {
         /// `last_clipboard` tracks both directions so nothing bounces back and forth.
         fn sync_clipboard(&mut self, window: &Window, cx: &mut Context<Self>) {
             #[cfg(target_os = "linux")]
-            if let Some(clipboard) = &self.clipboard {
+            if let Some(clipboard) = &mut self.clipboard {
                 if let Some(text) = self.shared.take_clipboard() {
                     if self.last_clipboard.as_deref() != Some(text.as_str()) {
                         clipboard.set(text.clone());
                         self.last_clipboard = Some(text);
                     }
                 }
-                // Only what is copied from here on, and only while connected. What was copied
-                // while disconnected is dropped here too.
-                if let Some(text) = clipboard.take_copied() {
+                // Only what is copied from here on, and only while connected.
+                if let Some(text) = clipboard.take_copied(self.shared.status().connected) {
                     let new = self.last_clipboard.as_deref() != Some(text.as_str());
-                    if new && self.shared.status().connected {
+                    if new {
                         self.last_clipboard = Some(text.clone());
                         self.shared.push_clipboard(text);
                     }
@@ -3351,13 +3345,12 @@ mod app {
         fn drop(&mut self) {
             self.shared.quit();
             // The session draws on this window's connection to the compositor, which goes away
-            // next. Give it the moment it needs to stop.
+            // next. If the session is stuck, end here and leave the window to the system: using
+            // it after it is gone would crash.
             #[cfg(target_os = "linux")]
-            if self.screen == Screen::Session {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !self.shared.finished.load(Ordering::Relaxed) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+            if !crate::present::close_window(Duration::from_secs(3)) {
+                tracing::warn!("the video did not stop in time; exiting");
+                std::process::exit(0);
             }
         }
     }

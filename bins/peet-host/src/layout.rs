@@ -19,7 +19,8 @@ const SETTLE: Duration = Duration::from_millis(400);
 /// the viewer should not jump to another one for that.
 const GONE: Duration = Duration::from_secs(5);
 
-/// Reports layouts that differ from `known` until told to stop.
+/// Reports layouts that differ from `known` until told to stop. After a time without any
+/// monitors it reports the layout even if it is the same: streams may have given up meanwhile.
 pub fn watch(known: Vec<MonitorDesc>, tx: &mpsc::Sender<Vec<MonitorDesc>>, stop: &AtomicBool) {
     let mut watcher = Watcher::new(known);
     while !stop.load(Ordering::Relaxed) {
@@ -28,7 +29,7 @@ pub fn watch(known: Vec<MonitorDesc>, tx: &mpsc::Sender<Vec<MonitorDesc>>, stop:
             Ok(seen) => seen,
             Err(err) => {
                 tracing::debug!(%err, "could not list the monitors");
-                continue;
+                Vec::new()
             }
         };
         if let Some(layout) = watcher.observe(seen, Instant::now()) {
@@ -43,6 +44,8 @@ struct Watcher {
     reported: Vec<MonitorDesc>,
     /// A different layout, and when it was first seen.
     candidate: Option<(Vec<MonitorDesc>, Instant)>,
+    /// There were no monitors since the last report.
+    blank: bool,
     /// The ID each monitor had first. The system numbers monitors by their place in a list, so
     /// one that is unplugged would pass its number on to another.
     ids: HashMap<String, MonitorId>,
@@ -54,14 +57,16 @@ impl Watcher {
             ids: known.iter().map(|m| (m.name.clone(), m.id)).collect(),
             reported: known,
             candidate: None,
+            blank: false,
         }
     }
 
-    /// Takes the current layout, and returns it once it is new and has settled.
+    /// Takes the current layout, and returns it once it is new, or back, and has settled.
     fn observe(&mut self, mut seen: Vec<MonitorDesc>, now: Instant) -> Option<Vec<MonitorDesc>> {
         self.number(&mut seen);
         // No monitors at all is a moment between two layouts, or all of them asleep.
-        if seen.is_empty() || seen == self.reported {
+        self.blank |= seen.is_empty();
+        if seen.is_empty() || (seen == self.reported && !self.blank) {
             self.candidate = None;
             return None;
         }
@@ -80,6 +85,7 @@ impl Watcher {
             return None;
         }
         self.candidate = None;
+        self.blank = false;
         self.reported.clone_from(&seen);
         Some(seen)
     }
@@ -153,6 +159,19 @@ mod tests {
         assert_eq!(watcher.observe(one, start + GONE / 2), None);
         assert_eq!(watcher.observe(Vec::new(), start + GONE), None);
         assert_eq!(watcher.observe(both, start + GONE * 2), None);
+    }
+
+    #[test]
+    fn the_same_monitors_are_reported_when_all_were_gone() {
+        let start = Instant::now();
+        let one = vec![monitor(0, "A", 0, 1920)];
+        let mut watcher = Watcher::new(one.clone());
+        assert_eq!(watcher.observe(Vec::new(), start), None);
+        let back = start + GONE * 4;
+        assert_eq!(watcher.observe(one.clone(), back), None);
+        let report = watcher.observe(one.clone(), back + SETTLE);
+        assert_eq!(report.as_ref(), Some(&one));
+        assert_eq!(watcher.observe(one, back + SETTLE * 3), None);
     }
 
     #[test]

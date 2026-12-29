@@ -23,6 +23,10 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
   more than about ten seconds after the previous capture.
 - Input from different connections no longer mixes: `peet key` right after `peet type` waits until
   the text has been typed.
+- Disconnecting a session at the host also stops the text it was still typing.
+- A click lands where it was sent, even if somebody moves the mouse while it waits for typing to
+  finish.
+- A minimised window of a program that hangs no longer holds up a request to bring it to the front.
 - Streams captured with Windows.Graphics.Capture, such as single windows, drop fewer pictures
   at 60 fps.
 - A `peet` command ends its session as it exits. The host often kept it open for another eight
@@ -30,6 +34,8 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 - The viewer follows the host's displays during a session. It used to stretch the picture after a
   resolution change, and stayed on a display that had been unplugged. Now it moves to the primary
   display, and displays that appear join the list. This needs the new version on the host.
+- The viewer keeps its frame rate and bitrate limits when you switch displays or open a window, and
+  finds the display you were watching again after a reconnect, even if the host renumbered them.
 
 ## 0.5.0 - 2026-11-29
 

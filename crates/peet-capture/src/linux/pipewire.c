@@ -100,7 +100,7 @@ static bool has_picture(const struct spa_buffer *buffer) {
     struct spa_meta_header *header =
         spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(*header));
     return buffer->n_datas > 0 && d->data != NULL && d->chunk != NULL &&
-           !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) &&
+           !(d->chunk->flags & (SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY)) &&
            !(header != NULL && (header->flags & SPA_META_HEADER_FLAG_CORRUPTED));
 }
 
@@ -127,8 +127,9 @@ static void on_process(void *user) {
     uint32_t width = s->format.size.width;
     uint32_t height = s->format.size.height;
     uint32_t stride = d->chunk->stride > 0 ? (uint32_t)d->chunk->stride : width * 4;
-    uint64_t end = (uint64_t)d->chunk->offset + (uint64_t)stride * height;
-    if (width > 0 && height > 0 && stride >= width * 4 && end <= d->maxsize) {
+    uint64_t size = (uint64_t)stride * height;
+    if (width > 0 && height > 0 && stride >= width * 4 && size <= d->chunk->size &&
+        d->chunk->offset + size <= d->maxsize) {
         struct peet_frame frame = {
             .width = width,
             .height = height,
@@ -261,7 +262,10 @@ struct peet_stream *peet_stream_open(uint32_t node, uint32_t width, uint32_t hei
     s->stream = pw_stream_new(s->core, "PeetConnect",
                               pw_properties_new(PW_KEY_MEDIA_TYPE, "Video",
                                                 PW_KEY_MEDIA_CATEGORY, "Capture",
-                                                PW_KEY_MEDIA_ROLE, "Screen", NULL));
+                                                PW_KEY_MEDIA_ROLE, "Screen",
+                                                /* Never continue with another source, a camera
+                                                 * say, when this one ends. */
+                                                PW_KEY_NODE_DONT_RECONNECT, "true", NULL));
     if (s->stream == NULL) {
         goto fail;
     }
