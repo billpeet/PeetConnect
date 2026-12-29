@@ -1,0 +1,27 @@
+# Builds the version in this checkout: run `makepkg -si` here.
+pkgname=peetconnect
+pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../../Cargo.toml" | head -n1 | tr - _)
+pkgrel=1
+pkgdesc='Remote desktop built for Tailscale: viewer, host, tray app and command line'
+arch=('x86_64')
+url='https://github.com/billpeet/peetconnect'
+license=('MIT')
+depends=('ffmpeg' 'fontconfig' 'freetype2' 'gcc-libs' 'glibc' 'libpipewire' 'libglvnd'
+         'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
+makedepends=('cargo' 'pkgconf')
+optdepends=('kwin: share this computer (the host needs Plasma on Wayland)'
+            'tailscale: reach computers by their tailnet names')
+options=('!lto')
+
+_root="$startdir/../.."
+
+build() {
+  cd "$_root"
+  cargo build --release --locked -p peet -p peet-host -p peet-viewer -p peet-tray
+}
+
+package() {
+  cd "$_root"
+  cargo xtask install-linux --no-build --destdir "$pkgdir" --prefix /usr
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

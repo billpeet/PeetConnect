@@ -4,15 +4,88 @@
 //! still does not need the GPU path. Windows use Windows.Graphics.Capture, which sees a window
 //! even when others cover it; where WGC is unavailable (the SYSTEM service) the window is cut
 //! out of a GDI capture of its monitor. Runs on a blocking thread.
+//!
+//! On Linux both are the first frame of a short-lived capture.
 
 use std::time::Duration;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, RgbaImage};
+#[cfg(windows)]
 use peet_capture::windows::{GdiCapturer, WgcCapturer, WgcOptions, WgcTarget};
 use peet_capture::{CaptureError, CpuFrame, MonitorDesc};
 use peet_proto::{Codec, EncodedImage};
 
+#[cfg(target_os = "linux")]
+pub fn capture(
+    monitor: &MonitorDesc,
+    codec: Codec,
+    max_width: Option<u32>,
+) -> Result<EncodedImage, String> {
+    let target = peet_capture::linux::Target::Monitor(monitor);
+    // A display that this session just woke drops out and comes back.
+    let since = std::time::Instant::now();
+    let picture = loop {
+        match still(target) {
+            Err(_) if since.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            other => break other?,
+        }
+    };
+    let (bgra, width, height) = picture.ok_or("the display delivered no picture")?;
+    encode(bgra, width, height, codec, max_width)
+}
+
+/// A still of one window. Fails for a minimised window, which KWin does not render.
+#[cfg(target_os = "linux")]
+pub fn capture_window(
+    id: u64,
+    _adapter_index: u32,
+    codec: Codec,
+    max_width: Option<u32>,
+    _popups: bool,
+    _crop: bool,
+) -> Result<EncodedImage, String> {
+    let window = peet_capture::linux::describe_window(id)
+        .ok_or_else(|| format!("window {id:#x} not found"))?;
+    if window.minimized {
+        return Err("the window is minimised; focus it first".into());
+    }
+    let target = peet_capture::linux::Target::Window(id);
+    let (bgra, width, height) = still(target)?.ok_or("the window delivered no picture")?;
+    encode(bgra, width, height, codec, max_width)
+}
+
+/// The first picture of `target`, as tightly packed rows. `None` if none comes.
+#[cfg(target_os = "linux")]
+fn still(target: peet_capture::linux::Target<'_>) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+    let mut capture = peet_capture::linux::Capturer::new(target, 60).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        match capture.acquire(Duration::from_millis(200)) {
+            Ok(meta) if meta.desktop_updated => {
+                let CpuFrame {
+                    width,
+                    height,
+                    stride,
+                    bgra,
+                } = capture.frame();
+                let rows = bgra.chunks_exact(*stride).take(*height as usize);
+                let packed = rows
+                    .flat_map(|row| &row[..*width as usize * 4])
+                    .copied()
+                    .collect();
+                return Ok(Some((packed, *width, *height)));
+            }
+            Ok(_) | Err(CaptureError::Timeout) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
 pub fn capture(
     monitor: &MonitorDesc,
     codec: Codec,
@@ -25,6 +98,7 @@ pub fn capture(
 }
 
 /// A still of one window. Fails for a minimised window, which DWM does not render.
+#[cfg(windows)]
 pub fn capture_window(
     id: u64,
     adapter_index: u32,

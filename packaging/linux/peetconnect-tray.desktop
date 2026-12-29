@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PeetConnect Tray
+Comment=Shares this computer and shows who is viewing it
+Exec=@BIN@/peet-tray
+Icon=peetconnect
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;host;share;

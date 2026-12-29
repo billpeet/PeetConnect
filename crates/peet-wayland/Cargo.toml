@@ -1,0 +1,24 @@
+[package]
+name = "peet-wayland"
+description = "The host's connection to the Wayland compositor (KWin): outputs, windows, screencast streams, input, clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+peet-proto.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing.workspace = true
+rustix = { version = "1", features = ["event", "pipe"] }
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
+
+[lints]
+workspace = true

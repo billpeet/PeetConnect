@@ -121,6 +121,18 @@ pub enum EndpointGuard {
     Iroh(std::sync::Arc<BrokerEndpoint>),
 }
 
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        // The goodbye is sent by a background task. Without it (a process that exits at once)
+        // the host keeps the session open until it times out.
+        if let Self::Quinn(endpoint) = self {
+            endpoint.close(quinn::VarInt::from_u32(0), b"");
+            let endpoint = endpoint.clone();
+            broker::close_in_background(async move { endpoint.wait_idle().await });
+        }
+    }
+}
+
 fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(

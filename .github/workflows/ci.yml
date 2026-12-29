@@ -22,6 +22,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libpipewire-0.3-dev \
+            libavcodec-dev libavutil-dev libswscale-dev libwayland-dev libegl-dev libgles-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
@@ -29,6 +35,8 @@ jobs:
       # Stage and zip what would ship, so packaging breakage shows before a release.
       - if: runner.os == 'Windows'
         run: cargo xtask dist --no-build --no-installer
+      - if: runner.os == 'Linux'
+        run: cargo xtask install-linux --no-build --prefix /usr --destdir target/package
 
   # The broker ships as a Linux image; make sure it still builds.
   broker-image:

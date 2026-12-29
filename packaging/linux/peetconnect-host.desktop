@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PeetConnect Host
+Comment=Shares this computer's screen with viewers you allow
+Exec=@BIN@/peet-host
+Icon=peetconnect
+Terminal=true
+NoDisplay=true
+# Capture, input, the window list and the clipboard. Earlier Plasma 6 releases give these only to
+# a program with a file like this one, matched by the path in Exec.
+X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input,org_kde_plasma_window_management,zkde_screencast_unstable_v1,ext_data_control_manager_v1

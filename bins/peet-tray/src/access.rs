@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, IDCANCEL, SWP_NOMOVE, SWP_NOSIZE,
 };
 
+use crate::text;
+
 const ACCEPT: i32 = 100;
 const ALWAYS: i32 = 101;
 const DENY: i32 = 102;
@@ -92,22 +94,10 @@ struct Watch<'a> {
 
 fn show(question: &Question, prompts: &Prompts) -> Option<AccessAnswer> {
     let title = wide("PeetConnect");
-    let main = wide(&format!(
-        "{} wants to connect to this computer",
-        question.name
-    ));
-    let via = match question.path.as_str() {
-        "relayed" => "through the broker's relay".to_string(),
-        p => p
-            .strip_prefix("direct ")
-            .map_or_else(|| p.to_string(), |addr| format!("directly from {addr}")),
-    };
-    let content = wide(&format!(
-        "Device {} is connecting over the internet, {via}. It is not paired with this \
-         computer.\n\nAccept only if you are expecting it: it will see this screen and can \
-         use the mouse and keyboard.",
-        question.fingerprint
-    ));
+    let (main, content) =
+        text::access_question(&question.name, &question.fingerprint, &question.path);
+    let main = wide(&main);
+    let content = wide(&content);
     let footer = wide(&countdown(u64::from(question.timeout_secs)));
     let labels = [
         wide("Accept\nAllow this connection only"),

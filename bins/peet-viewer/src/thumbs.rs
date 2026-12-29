@@ -3,6 +3,7 @@
 //! demand.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -47,7 +48,8 @@ pub fn save(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("png.tmp");
-    std::fs::write(&tmp, png)?;
+    // A picture of someone's desktop: for this user only.
+    peet_core::identity::create_private(&tmp)?.write_all(png)?;
     std::fs::rename(&tmp, path)
 }
 

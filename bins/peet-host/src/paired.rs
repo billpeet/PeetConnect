@@ -148,7 +148,7 @@ fn write(path: &Path, devices: &[PairedDevice], machine: bool) -> Result<()> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let temp = path.with_extension("toml.tmp");
-    std::fs::write(&temp, format!("{HEADER}\n{body}"))
+    crate::config::write_private(&temp, &format!("{HEADER}\n{body}"))
         .with_context(|| format!("writing {}", temp.display()))?;
     std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
     #[cfg(windows)]

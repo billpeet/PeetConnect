@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const XBUTTON1: u32 = 0x0001;
 const XBUTTON2: u32 = 0x0002;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::InputError;
 
 #[derive(Debug, Default)]
@@ -28,7 +30,7 @@ impl WinInjector {
     // `&mut self` is unused today but kept so a future injector can hold state, such as the set
     // of keys it has pressed, and release them on drop.
     #[allow(clippy::unused_self)]
-    pub fn inject(&mut self, event: &InputEvent) -> Result<(), InputError> {
+    pub fn inject(&mut self, event: &InputEvent, stop: &AtomicBool) -> Result<(), InputError> {
         match event {
             InputEvent::MouseMove { x, y } => send(&[mouse_move(*x, *y)]),
             InputEvent::MouseButton { button, pressed } => send(&[mouse_button(*button, *pressed)]),
@@ -50,7 +52,7 @@ impl WinInjector {
                 extended,
                 pressed,
             } => send(&[key_scancode(*scancode, *extended, *pressed)]),
-            InputEvent::Text { text } => inject_text(text),
+            InputEvent::Text { text } => inject_text(text, stop),
         }
     }
 }
@@ -60,8 +62,11 @@ impl WinInjector {
 /// All Unicode injection rides the single `VK_PACKET` virtual key, so pushing a whole string in
 /// one `SendInput` burst makes the target coalesce the rapid same-key messages and repeat the
 /// last character. Sending each unit as its own call, with a short gap, keeps every character.
-fn inject_text(text: &str) -> Result<(), InputError> {
+fn inject_text(text: &str, stop: &AtomicBool) -> Result<(), InputError> {
     for (i, unit) in text.encode_utf16().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }

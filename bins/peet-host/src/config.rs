@@ -26,7 +26,7 @@
 //! [video]
 //! fps = 60
 //! max_bitrate_kbps = 12000
-//! capture = "auto"   # auto | dxgi | wgc | gdi
+//! capture = "auto"   # auto | dxgi | wgc | gdi (Windows)
 //!
 //! [update]
 //! automatic = true    # the service installs updates by itself (per-machine installs)
@@ -426,6 +426,12 @@ pub fn write_broker(path: &Path, url: &str, token: Option<&str>) -> Result<bool>
     edit_broker(path, &edits)
 }
 
+/// Writes a file only this user can read: these hold the PIN, password verifier and pairings.
+pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    peet_transport::identity::create_private(path)?.write_all(text.as_bytes())
+}
+
 /// Sets (`Some`) or removes (`None`) keys of the `[broker]` table in place, creating the file
 /// or the table as needed. Returns whether the file had a `[broker]` table before.
 fn edit_broker(path: &Path, edits: &[(&str, Option<String>)]) -> Result<bool> {
@@ -471,7 +477,7 @@ fn edit_broker(path: &Path, edits: &[(&str, Option<String>)]) -> Result<bool> {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let temp = path.with_extension("toml.tmp");
-    std::fs::write(&temp, updated).with_context(|| format!("writing {}", temp.display()))?;
+    write_private(&temp, &updated).with_context(|| format!("writing {}", temp.display()))?;
     std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(had_broker)
 }

@@ -12,6 +12,7 @@
 //! file counts only when it and its folder belong to SYSTEM or Administrators: otherwise one
 //! user could point everyone else's viewer at a broker of their choosing.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use peet_transport::RelayUrl;
@@ -147,7 +148,10 @@ impl ClientConfig {
             std::fs::create_dir_all(dir).map_err(write_err)?;
         }
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, format!("{HEADER}{body}")).map_err(write_err)?;
+        // It can hold the broker's enrolment token.
+        peet_transport::identity::create_private(&tmp)
+            .and_then(|mut file| write!(file, "{HEADER}{body}"))
+            .map_err(write_err)?;
         std::fs::rename(&tmp, path).map_err(write_err)
     }
 }
@@ -229,5 +233,20 @@ mod tests {
                 .expect("ProgramData")
         ));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_the_client_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("peet-config-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.toml");
+        // Written by an older version, for everyone to read.
+        std::fs::write(&path, "").unwrap();
+        ClientConfig::default().write(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

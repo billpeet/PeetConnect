@@ -1,8 +1,7 @@
 //! Remote session: network thread, decode thread, and the state they share with the UI.
 //!
 //! The network thread runs a tokio runtime with the `peet-core` session and forwards video
-//! frames to the decode thread. The decode thread owns the D3D device, the H.264 decoder and
-//! the DirectComposition presenter. The UI thread only reads [`RemoteShared`] and sends
+//! frames to the decode thread. The decode thread owns the H.264 decoders and the presenter. The UI thread only reads [`RemoteShared`] and sends
 //! control messages through the session's [`Control`] handle.
 
 use std::collections::HashMap;
@@ -14,8 +13,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use gpui::RenderImage;
 use image::{Frame, ImageBuffer};
-use peet_capture::windows::D3dDevice;
-use peet_codec::windows::MfH264Decoder;
 use peet_core::{ConnectOptions, ConnectionPath, Control, Event};
 use peet_proto::{
     AuthMethod, Codec, ControlMessage, CursorShape, Feature, InputEvent, MonitorId, MonitorInfo,
@@ -23,9 +20,8 @@ use peet_proto::{
 };
 use smallvec::SmallVec;
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::HWND;
 
-use crate::present::{Presenter, SharedPlacement, SharedTiles, Tile, View};
+use crate::present::{Decoder, NativeWindow, Presenter, SharedPlacement, SharedTiles, Tile, View};
 
 /// Everything the UI shows about the session.
 #[derive(Debug, Default, Clone)]
@@ -95,6 +91,33 @@ impl RemoteStatus {
             .collect()
     }
 
+    /// The current monitor's number in a new connection's list, where monitors may be numbered
+    /// differently.
+    fn same_monitor(&self, monitors: &[MonitorInfo]) -> Option<u32> {
+        let current = self.monitors.iter().find(|m| Some(m.id) == self.current)?;
+        let same = monitors.iter().find(|m| m.name == current.name)?;
+        Some(same.id.0)
+    }
+
+    /// Replaces the monitor list and returns the monitors whose streams are now needed. The
+    /// host has already stopped the streams of monitors that are gone.
+    fn replace_monitors(&mut self, monitors: Vec<MonitorInfo>) -> Vec<MonitorId> {
+        let old = std::mem::replace(&mut self.monitors, monitors);
+        let known = |id: MonitorId| old.iter().any(|m| m.id == id);
+        let mut start = Vec::new();
+        if self.window.is_none() && self.all_monitors {
+            start.extend(self.monitors.iter().map(|m| m.id).filter(|&id| !known(id)));
+        }
+        if !self.monitors.iter().any(|m| Some(m.id) == self.current) {
+            let next = self.monitors.iter().find(|m| m.primary);
+            self.current = next.or(self.monitors.first()).map(|m| m.id);
+            if self.window.is_none() && !self.all_monitors {
+                start.extend(self.current);
+            }
+        }
+        start
+    }
+
     /// The stream whose statistics the status bar shows.
     pub fn main_source(&self) -> Option<SourceId> {
         match &self.window {
@@ -140,6 +163,8 @@ pub struct RemoteShared {
     pub refresh_windows: AtomicBool,
     /// When the shown window was last asked to come to the front.
     last_focus: Mutex<Option<Instant>>,
+    /// The user's limits for every stream: frames per second and kbit/s.
+    limits: Mutex<(Option<u16>, Option<u32>)>,
 }
 
 /// A window stream asks the host to bring its window forward before input, at most this often.
@@ -255,19 +280,19 @@ impl RemoteShared {
             disable
         };
         for previous in disable {
-            stream(&control, previous, false);
+            self.stream(&control, previous, false);
         }
         *self.last_focus.lock().expect("focus poisoned") = None;
-        stream(&control, SourceId::Window(window.id), true);
+        self.stream(&control, SourceId::Window(window.id), true);
     }
 
     /// Stops a shown window's stream, if any. Returns whether one was shown.
-    fn leave_window(control: &Control, status: &mut RemoteStatus) -> bool {
+    fn leave_window(&self, control: &Control, status: &mut RemoteStatus) -> bool {
         let Some(window) = status.window.take() else {
             return false;
         };
         if !status.window_closed {
-            stream(control, SourceId::Window(window.id), false);
+            self.stream(control, SourceId::Window(window.id), false);
         }
         status.window_closed = false;
         true
@@ -279,7 +304,7 @@ impl RemoteShared {
         let Some(control) = control else { return };
         let disable: Vec<MonitorId> = {
             let mut status = self.status.lock().expect("status poisoned");
-            let left_window = Self::leave_window(&control, &mut status);
+            let left_window = self.leave_window(&control, &mut status);
             if !left_window && !status.all_monitors && status.current == Some(monitor) {
                 return;
             }
@@ -307,9 +332,43 @@ impl RemoteShared {
             disable
         };
         for previous in disable {
-            stream(&control, SourceId::Monitor(previous), false);
+            self.stream(&control, SourceId::Monitor(previous), false);
         }
-        stream(&control, SourceId::Monitor(monitor), true);
+        self.stream(&control, SourceId::Monitor(monitor), true);
+    }
+
+    /// Takes the host's new monitor layout. A monitor on screen keeps its stream; one that
+    /// is new gets a stream if every monitor is shown, and the primary one takes over from one
+    /// that is gone.
+    fn monitors_changed(&self, control: &Control, monitors: Vec<MonitorInfo>) {
+        let start = self
+            .status
+            .lock()
+            .expect("status poisoned")
+            .replace_monitors(monitors);
+        for view in self.status().views() {
+            // On Windows a picture that moves on screen is dropped until the next one comes,
+            // which a still monitor would not send by itself.
+            let new = start.iter().any(|&m| view.source == SourceId::Monitor(m));
+            if !new {
+                control.try_send(ControlMessage::RequestKeyframe {
+                    source: view.source,
+                });
+            }
+        }
+        for monitor in start {
+            self.stream(control, SourceId::Monitor(monitor), true);
+        }
+    }
+
+    fn stream(&self, control: &Control, source: SourceId, enabled: bool) {
+        let (max_fps, max_bitrate_kbps) = *self.limits.lock().expect("limits poisoned");
+        control.try_send(ControlMessage::SetStream {
+            source,
+            enabled,
+            max_fps,
+            max_bitrate_kbps,
+        });
     }
 
     /// Shows every monitor at once.
@@ -318,7 +377,7 @@ impl RemoteShared {
         let Some(control) = control else { return };
         let monitors: Vec<MonitorId> = {
             let mut status = self.status.lock().expect("status poisoned");
-            let left_window = Self::leave_window(&control, &mut status);
+            let left_window = self.leave_window(&control, &mut status);
             if status.all_monitors && !left_window {
                 return;
             }
@@ -326,18 +385,9 @@ impl RemoteShared {
             status.monitors.iter().map(|m| m.id).collect()
         };
         for monitor in monitors {
-            stream(&control, SourceId::Monitor(monitor), true);
+            self.stream(&control, SourceId::Monitor(monitor), true);
         }
     }
-}
-
-fn stream(control: &Control, source: SourceId, enabled: bool) {
-    control.try_send(ControlMessage::SetStream {
-        source,
-        enabled,
-        max_fps: None,
-        max_bitrate_kbps: None,
-    });
 }
 
 /// Finds a window by hex or decimal id, or by case-insensitive title substring (front-most
@@ -361,7 +411,7 @@ fn find_window(windows: &[WindowInfo], spec: &str) -> Option<WindowInfo> {
 
 pub struct Config {
     pub session: SessionConfig,
-    pub window: Receiver<isize>,
+    pub window: Receiver<NativeWindow>,
     pub placement: SharedPlacement,
     pub vsync: bool,
     pub shared: Arc<RemoteShared>,
@@ -506,11 +556,20 @@ async fn session(
     let session = result.with_context(|| format!("connecting to {target}"))?;
     let (info, control, mut events, guard) = session.split();
 
+    let limits = (
+        Some(u16::try_from(config.fps).unwrap_or(60)),
+        Some(config.bitrate_kbps),
+    );
+    *shared.limits.lock().expect("limits poisoned") = limits;
+
     // After a reconnect, go back to what the user was watching.
     let (wanted, all_monitors, mut window, first) = {
         let status = shared.status();
         (
-            status.current.map(|m| m.0).or(config.monitor),
+            match status.current {
+                Some(_) => status.same_monitor(&info.monitors),
+                None => config.monitor,
+            },
             status.all_monitors,
             status.window.clone().filter(|_| !status.window_closed),
             !status.connected && !status.reconnecting,
@@ -531,7 +590,7 @@ async fn session(
     let monitor = info
         .monitors
         .iter()
-        .find(|m| wanted.is_none_or(|id| m.id.0 == id) && (wanted.is_some() || m.primary))
+        .find(|m| wanted.map_or(m.primary, |id| m.id.0 == id))
         .or(info.monitors.first())
         .map(|m| m.id)
         .context("host reports no monitors")?;
@@ -562,14 +621,7 @@ async fn session(
         vec![monitor.into()]
     };
     for id in wanted_streams {
-        control
-            .set_stream(
-                id,
-                true,
-                Some(u16::try_from(config.fps).unwrap_or(60)),
-                Some(config.bitrate_kbps),
-            )
-            .await?;
+        control.set_stream(id, true, limits.0, limits.1).await?;
     }
 
     // A thumbnail shortly after connecting (once the desktop has settled), then now and then.
@@ -620,7 +672,8 @@ async fn session(
                         }
                     }
                     Event::MonitorsChanged(monitors) => {
-                        shared.status.lock().expect("status poisoned").monitors = monitors;
+                        tracing::info!(count = monitors.len(), "the host's monitors changed");
+                        shared.monitors_changed(&control, monitors);
                     }
                     Event::StreamStats { source, fps, bitrate_kbps, skipped } => {
                         let mut status = shared.status.lock().expect("status poisoned");
@@ -778,9 +831,13 @@ fn shape_image(shape: CursorShape) -> Option<Arc<RenderImage>> {
     ))))
 }
 
+/// How often the video follows a window being resized while no pictures arrive.
+#[cfg(target_os = "linux")]
+const REDRAW_EVERY: Duration = Duration::from_millis(15);
+
 /// Decoder state for one stream.
 struct Dec {
-    decoder: MfH264Decoder,
+    decoder: Decoder,
     size: (u32, u32),
     last_seq: u64,
     waiting_for_keyframe: bool,
@@ -788,18 +845,15 @@ struct Dec {
 
 fn decode_loop(
     mut frames: mpsc::Receiver<VideoFrame>,
-    window: &Receiver<isize>,
+    window: &Receiver<NativeWindow>,
     placement: SharedPlacement,
     vsync: bool,
     shared: &RemoteShared,
 ) -> Result<()> {
-    let hwnd = window
+    let window = window
         .recv()
         .context("UI never provided its window handle")?;
-    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-    let device = D3dDevice::for_adapter(0)?;
-    let mut presenter =
-        Presenter::new(device.clone(), hwnd, placement, shared.tiles.clone(), vsync)?;
+    let mut presenter = Presenter::open(window, placement, shared.tiles.clone(), vsync)?;
 
     let long_ago = || {
         Instant::now()
@@ -811,9 +865,34 @@ fn decode_loop(
     let mut period = Instant::now();
     let mut frames_in_period: u32 = 0;
     let mut decode_time = Duration::ZERO;
+    let mut last_picture = Instant::now();
+    let mut longest_gap = Duration::ZERO;
     let mut generation = shared.generation.load(Ordering::Relaxed);
 
-    while let Some(frame) = frames.blocking_recv() {
+    #[cfg(target_os = "linux")]
+    let timer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    #[cfg(target_os = "linux")]
+    let mut next_frame = |presenter: &mut Presenter| -> Result<Option<VideoFrame>> {
+        // Between pictures, keep up with the window: a still host sends nothing to redraw for.
+        loop {
+            // The window may be about to go, whatever the network thread is waiting for.
+            if shared.quit.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let wait = async { tokio::time::timeout(REDRAW_EVERY, frames.recv()).await };
+            if let Ok(frame) = timer.block_on(wait) {
+                return Ok(frame);
+            }
+            presenter.refresh(&shared.status.lock().expect("status poisoned").views())?;
+        }
+    };
+    #[cfg(windows)]
+    let mut next_frame =
+        |_: &mut Presenter| -> Result<Option<VideoFrame>> { Ok(frames.blocking_recv()) };
+
+    while let Some(frame) = next_frame(&mut presenter)? {
         let frame_source = frame.source;
         let (visible, main) = {
             let status = shared.status.lock().expect("status poisoned");
@@ -838,7 +917,7 @@ fn decode_loop(
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = decoders.entry(frame_source) {
             slot.insert(Dec {
-                decoder: MfH264Decoder::new(size.0, size.1, &device.device)?,
+                decoder: presenter.decoder(size.0, size.1)?,
                 size,
                 last_seq: frame.seq.saturating_sub(1),
                 waiting_for_keyframe: true,
@@ -869,6 +948,7 @@ fn decode_loop(
             Ok(pictures) => pictures,
             Err(err) => {
                 tracing::warn!(%err, seq = frame.seq, "decode failed; waiting for a keyframe");
+                presenter.decode_failed();
                 decoders.remove(&frame_source);
                 let since = last_keyframe_request
                     .entry(frame_source)
@@ -881,6 +961,8 @@ fn decode_loop(
         for picture in &pictures {
             presenter.present(frame_source, picture, &visible)?;
             frames_in_period += 1;
+            longest_gap = longest_gap.max(last_picture.elapsed());
+            last_picture = Instant::now();
         }
         if period.elapsed() >= Duration::from_secs(1) {
             let secs = period.elapsed().as_secs_f64();
@@ -891,6 +973,16 @@ fn decode_loop(
             } else {
                 0.0
             };
+            // The average hides a stutter, so log the longest wait for a picture too.
+            tracing::debug!(
+                fps = status.fps.round(),
+                longest_gap_ms = longest_gap.as_secs_f64() * 1e3,
+                decode_ms = status.decode_ms,
+                kbps = status.kbps,
+                skipped = status.skipped,
+                "pictures"
+            );
+            longest_gap = Duration::ZERO;
             frames_in_period = 0;
             decode_time = Duration::ZERO;
             period = Instant::now();
@@ -906,5 +998,75 @@ fn request_keyframe(shared: &RemoteShared, source: SourceId, last: &mut Instant)
     *last = Instant::now();
     if let Some(control) = shared.control.lock().expect("control poisoned").as_ref() {
         control.try_send(ControlMessage::RequestKeyframe { source });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peet_proto::Rect;
+
+    fn monitor(id: u32, primary: bool, width: u32) -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId(id),
+            name: format!("DP-{id}"),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height: 1080,
+            },
+            scale_percent: 100,
+            primary,
+        }
+    }
+
+    fn showing(current: u32) -> RemoteStatus {
+        RemoteStatus {
+            monitors: vec![monitor(0, true, 1920), monitor(1, false, 1920)],
+            current: Some(MonitorId(current)),
+            ..RemoteStatus::default()
+        }
+    }
+
+    #[test]
+    fn a_resized_monitor_keeps_its_stream() {
+        let mut status = showing(1);
+        let start = status.replace_monitors(vec![monitor(0, true, 1920), monitor(1, false, 1280)]);
+        assert_eq!(start, []);
+        assert_eq!(status.views()[0].bounds.width, 1280);
+    }
+
+    #[test]
+    fn the_primary_monitor_takes_over_from_one_that_is_gone() {
+        let mut status = showing(1);
+        let start = status.replace_monitors(vec![monitor(2, false, 1280), monitor(0, true, 1920)]);
+        assert_eq!(start, [MonitorId(0)]);
+        assert_eq!(status.current, Some(MonitorId(0)));
+    }
+
+    #[test]
+    fn a_monitor_is_found_again_under_another_number() {
+        let status = showing(1);
+        let mut renumbered = vec![monitor(1, true, 1920), monitor(0, false, 1920)];
+        renumbered[0].name = "DP-0".into();
+        renumbered[1].name = "DP-1".into();
+        assert_eq!(status.same_monitor(&renumbered), Some(0));
+        assert_eq!(status.same_monitor(&renumbered[..1]), None);
+    }
+
+    #[test]
+    fn a_new_monitor_joins_when_all_are_shown() {
+        let mut status = showing(0);
+        status.all_monitors = true;
+        let all = vec![
+            monitor(0, true, 1920),
+            monitor(1, false, 1920),
+            monitor(2, false, 1280),
+        ];
+        assert_eq!(status.replace_monitors(all.clone()), [MonitorId(2)]);
+        // Shown one at a time, it only joins the list.
+        let mut status = showing(0);
+        assert_eq!(status.replace_monitors(all), []);
     }
 }

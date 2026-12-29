@@ -1062,7 +1062,6 @@ async fn hosts_command(json: bool) -> Result<()> {
 }
 
 /// The broker ID of the host running on this machine, from its control pipe.
-#[cfg(windows)]
 async fn running_host_id() -> Option<peet_core::HostId> {
     let read = async {
         let pipe = peet_control::connect().await.ok()?;
@@ -1080,12 +1079,6 @@ async fn running_host_id() -> Option<peet_core::HostId> {
         .await
         .ok()
         .flatten()
-}
-
-#[cfg(not(windows))]
-#[allow(clippy::unused_async)] // the same signature as the Windows version, which awaits the pipe
-async fn running_host_id() -> Option<peet_core::HostId> {
-    None
 }
 
 pub(crate) async fn fetch_status(api: &LocalApi) -> Result<Status> {

@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SW_RESTORE,
 };
 
@@ -32,7 +32,7 @@ pub fn resize(id: u64, width: u32, height: u32) -> Result<(), String> {
             return Err("window is minimised".into());
         }
         if IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            restore(hwnd);
         }
         let mut outer = RECT::default();
         GetWindowRect(hwnd, &mut outer).map_err(|e| e.to_string())?;
@@ -66,7 +66,7 @@ pub fn focus(id: u64) -> Result<(), String> {
             return Err(format!("window {id:#x} not found"));
         }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            restore(hwnd);
         } else if same_process(GetForegroundWindow(), hwnd) {
             // Already in front, or one of its own popups (a menu, a dialog) is: leave it, so
             // an open menu is not dismissed before the click meant for it arrives.
@@ -82,6 +82,27 @@ pub fn focus(id: u64) -> Result<(), String> {
             Ok(())
         } else {
             Err("Windows refused to bring the window to the front".into())
+        }
+    }
+}
+
+/// Restores a minimised or maximised window, and gives it a moment to do so. `ShowWindow` would
+/// wait for as long as the window's program hangs.
+fn restore(hwnd: HWND) {
+    // SAFETY: plain window-manager calls, which fail on a stale handle.
+    unsafe {
+        // A minimised window can go back to being maximised.
+        let state = if IsIconic(hwnd).as_bool() {
+            IsIconic
+        } else {
+            IsZoomed
+        };
+        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        for _ in 0..50 {
+            if !state(hwnd).as_bool() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 }

@@ -16,24 +16,46 @@
 //! The pipe accepts no remote clients, and its security descriptor admits SYSTEM,
 //! administrators, the host process's owner and interactive users. The last one matters when
 //! the host runs as the service worker under SYSTEM and the tray runs as the signed-in user.
+//!
+//! On Linux the same conversation runs over a Unix socket in the user's runtime directory,
+//! which only that user can open.
 
 pub use peet_broker_api::HostId;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Name of the host's control pipe. One host serves a machine, so the name is fixed.
+#[cfg(windows)]
 pub const PIPE_NAME: &str = r"\\.\pipe\peetconnect-host";
 
-/// Overrides [`PIPE_NAME`] (the part after `\\.\pipe\`) for host and tray alike, so a
-/// development host and tray can run beside an installed pair.
+/// Names another pipe (the part after `\\.\pipe\`) or socket (without `.sock`) for host and tray
+/// alike, so a development host and tray can run beside an installed pair.
 pub const PIPE_NAME_ENV: &str = "PEETCONNECT_CONTROL_PIPE";
 
+fn chosen_name() -> Option<String> {
+    let name = std::env::var(PIPE_NAME_ENV).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// The pipe this process serves or connects to: [`PIPE_NAME`], unless [`PIPE_NAME_ENV`] is set.
+#[cfg(windows)]
 pub fn pipe_name() -> String {
-    match std::env::var(PIPE_NAME_ENV) {
-        Ok(name) if !name.trim().is_empty() => format!(r"\\.\pipe\{}", name.trim()),
-        _ => PIPE_NAME.to_string(),
+    match chosen_name() {
+        Some(name) => format!(r"\\.\pipe\{name}"),
+        None => PIPE_NAME.to_string(),
     }
+}
+
+/// The socket this process serves or connects to: `$XDG_RUNTIME_DIR/peetconnect/host.sock`,
+/// unless [`PIPE_NAME_ENV`] names another.
+#[cfg(unix)]
+pub fn pipe_name() -> String {
+    let name = chosen_name().unwrap_or_else(|| "host".to_string());
+    socket::directory()
+        .join(format!("{name}.sock"))
+        .display()
+        .to_string()
 }
 
 /// Client to host.
@@ -356,7 +378,110 @@ where
 }
 
 #[cfg(windows)]
-pub use pipe::{connect, ControlListener};
+pub use pipe::{connect, ClientStream, ControlListener, ServerStream};
+#[cfg(unix)]
+pub use socket::{connect, ClientStream, ControlListener, ServerStream};
+
+#[cfg(unix)]
+mod socket {
+    use std::fs::{DirBuilder, File, Permissions, TryLockError};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use tokio::net::{UnixListener, UnixStream};
+
+    use super::pipe_name;
+
+    /// The host's end of one client's connection.
+    pub type ServerStream = UnixStream;
+    /// A client's end.
+    pub type ClientStream = UnixStream;
+
+    /// Where the sockets are: a directory of the user's own.
+    pub(crate) fn directory() -> PathBuf {
+        match std::env::var_os("XDG_RUNTIME_DIR") {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            // Without a login session: a directory beside the user's other private files.
+            _ => std::env::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".cache"),
+        }
+        .join("peetconnect")
+    }
+
+    /// Server side: hands out one connection per client.
+    #[derive(Debug)]
+    pub struct ControlListener {
+        listener: UnixListener,
+        path: PathBuf,
+        /// Held for as long as this host owns the name.
+        _lock: File,
+    }
+
+    impl ControlListener {
+        /// Takes the socket's name. Fails if another process already serves it.
+        pub fn bind() -> io::Result<Self> {
+            Self::bind_at(&PathBuf::from(pipe_name()))
+        }
+
+        pub(crate) fn bind_at(path: &Path) -> io::Result<Self> {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+            // The lock says whether a host is alive; a socket file outlives one that crashed.
+            let lock = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path.with_extension("lock"))?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "another host is running",
+                    ));
+                }
+                Err(TryLockError::Error(err)) => return Err(err),
+            }
+            match std::fs::remove_file(path) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+            let listener = UnixListener::bind(path)?;
+            std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+            Ok(Self {
+                listener,
+                path: path.to_path_buf(),
+                _lock: lock,
+            })
+        }
+
+        /// Waits for the next client of the same user.
+        pub async fn accept(&mut self) -> io::Result<ServerStream> {
+            loop {
+                let (stream, _) = self.listener.accept().await?;
+                let owner = std::fs::metadata(&self.path)?.uid();
+                let client = stream.peer_cred()?.uid();
+                if client == owner || client == 0 {
+                    return Ok(stream);
+                }
+            }
+        }
+    }
+
+    impl Drop for ControlListener {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Connects to a running host. `NotFound` or `ConnectionRefused` means none is running.
+    pub async fn connect() -> io::Result<ClientStream> {
+        UnixStream::connect(pipe_name()).await
+    }
+}
 
 #[cfg(windows)]
 mod pipe {
@@ -373,6 +498,11 @@ mod pipe {
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
     use super::pipe_name;
+
+    /// The host's end of one client's connection.
+    pub type ServerStream = NamedPipeServer;
+    /// A client's end.
+    pub type ClientStream = NamedPipeClient;
 
     /// Protected DACL: full control for SYSTEM, administrators and the creating owner; read and
     /// write (but not creating pipe instances) for interactive users.
@@ -531,6 +661,39 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_host_owns_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("peet-control-{}", std::process::id()));
+        let path = dir.join("host.sock");
+        let mut host = socket::ControlListener::bind_at(&path).unwrap();
+        for (file, mode) in [(&dir, 0o700), (&path, 0o600)] {
+            let found = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(found & 0o777, mode, "{}", file.display());
+        }
+        let second = socket::ControlListener::bind_at(&path).unwrap_err();
+        assert_eq!(second.kind(), std::io::ErrorKind::AddrInUse);
+
+        let (client, server) = tokio::join!(tokio::net::UnixStream::connect(&path), host.accept());
+        let (mut client, server) = (client.unwrap(), server.unwrap());
+        write_message(&mut client, &Request::Shutdown)
+            .await
+            .unwrap();
+        let mut reader = tokio::io::BufReader::new(server);
+        assert_eq!(
+            read_message::<_, Request>(&mut reader).await.unwrap(),
+            Some(Request::Shutdown)
+        );
+
+        // A host that crashed leaves its socket behind.
+        drop(host);
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        socket::ControlListener::bind_at(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

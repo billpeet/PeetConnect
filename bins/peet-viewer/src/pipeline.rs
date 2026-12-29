@@ -23,15 +23,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::present::{Presenter, SharedPlacement};
+use crate::UiFrame;
 use windows::Win32::Foundation::HWND;
-
-/// A frame ready for the GPUI image path.
-pub struct UiFrame {
-    pub image: Arc<RenderImage>,
-    pub captured_at: Instant,
-    pub width: u32,
-    pub height: u32,
-}
 
 pub enum Output {
     /// Read decoded frames back to system memory and send them to the UI as images.

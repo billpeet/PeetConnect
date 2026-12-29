@@ -8,12 +8,15 @@
 //! It is a GUI-subsystem program, so the Start menu opens no console window. Started from a
 //! terminal it attaches to that console for `--help` and logs; otherwise it logs to
 //! `%LOCALAPPDATA%\PeetConnect\viewer.log`.
+//!
+//! On Linux it needs a Wayland session, and there is no loopback rig: run a host with
+//! `--allow-local` and connect to 127.0.0.1 instead.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
-// On other platforms the binary is a stub, so nothing below main is reachable.
-#![cfg_attr(not(windows), allow(dead_code))]
+// On platforms other than Windows and Linux the binary is a stub.
+#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 
 #[derive(Debug, Parser)]
 #[command(name = "peet-viewer", version, about = "PeetConnect viewer")]
@@ -41,14 +44,18 @@ struct Cli {
     #[arg(long)]
     monitor: Option<u32>,
     /// Show one host window instead of a monitor: its id (hex or decimal) or part of its title.
-    #[arg(long, value_name = "ID|TITLE", conflicts_with = "loopback")]
+    #[arg(long, value_name = "ID|TITLE")]
+    #[cfg_attr(windows, arg(conflicts_with = "loopback"))]
     window: Option<String>,
+    #[cfg(windows)]
     /// Run the local loopback rig instead of a remote session.
     #[arg(long)]
     loopback: bool,
+    #[cfg(windows)]
     /// Loopback only: how video reaches the screen.
     #[arg(long, value_enum, default_value_t = PresentMode::D3d)]
     present: PresentMode,
+    #[cfg(windows)]
     /// Loopback only: capture backend.
     #[arg(long, value_enum, default_value_t = CaptureBackend::Auto)]
     capture: CaptureBackend,
@@ -58,18 +65,21 @@ struct Cli {
     /// Bitrate to request, kbit/s. Default: the saved setting (12000).
     #[arg(long)]
     bitrate_kbps: Option<u32>,
+    #[cfg(windows)]
     /// Loopback only: scale the captured desktop to this size before encoding, e.g. `3840x2160`.
     #[arg(long)]
     upscale: Option<String>,
     /// Present without waiting for vsync.
     #[arg(long)]
     no_vsync: bool,
+    #[cfg(windows)]
     /// Loopback only: fail instead of falling back to the software encoder.
     #[arg(long)]
     hardware_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
 enum PresentMode {
     /// Decode to system memory and draw with GPUI's `img` element (slow; for comparison).
     Gpui,
@@ -77,7 +87,8 @@ enum PresentMode {
     D3d,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
 enum CaptureBackend {
     Auto,
     Dxgi,
@@ -85,8 +96,9 @@ enum CaptureBackend {
 }
 
 fn main() -> anyhow::Result<()> {
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    // GPUI's graphics libraries narrate every buffer and shader at info.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,naga=warn,blade_graphics=warn,gpui=warn".into());
     match log_file() {
         Some(file) => tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -95,18 +107,19 @@ fn main() -> anyhow::Result<()> {
             .init(),
         None => tracing_subscriber::fmt()
             .with_env_filter(filter)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
             .with_writer(std::io::stderr)
             .init(),
     }
     let cli = Cli::parse();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         app::run(&cli)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = cli;
-        anyhow::bail!("peet-viewer currently supports Windows only")
+        anyhow::bail!("peet-viewer supports Windows and Linux only")
     }
 }
 
@@ -146,47 +159,64 @@ fn log_file() -> Option<std::fs::File> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod clipboard;
+#[cfg(any(windows, target_os = "linux"))]
 mod home;
 #[cfg(windows)]
 mod pipeline;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod present;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod remote;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod thumbs;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod ui;
 
-#[cfg(windows)]
+/// A frame ready for the GPUI image path, which only the loopback rig uses.
+#[cfg(any(windows, target_os = "linux"))]
+struct UiFrame {
+    image: std::sync::Arc<gpui::RenderImage>,
+    captured_at: std::time::Instant,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 mod app {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use anyhow::{Context as _, Result};
+    #[cfg(windows)]
+    use anyhow::Context as _;
+    use anyhow::Result;
     use gpui::{
         canvas, deferred, div, img, prelude::*, px, rgb, rgba, size, App, Application, Bounds,
         ClickEvent, ClipboardItem, Context, CursorStyle, FocusHandle, FontWeight, ImageSource,
         KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
         NavigationDirection, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent,
         SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-        WindowOptions,
+        WindowDecorations, WindowOptions,
     };
-    use peet_capture::windows::Backend;
     use peet_proto::{MonitorId, RejectReason};
+    #[cfg(target_os = "linux")]
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use crate::home::{self, Discovery, ViewerConfig};
-    use crate::pipeline::{self, Output, UiFrame};
-    use crate::present::{Placement, SharedPlacement};
+    #[cfg(windows)]
+    use crate::pipeline::{self, Output};
+    use crate::present::{Edges, NativeWindow, Placement, SharedPlacement};
     use crate::remote::{self, RemoteShared};
-    use crate::{thumbs, ui};
-    use crate::{CaptureBackend, Cli, PresentMode};
+    use crate::{thumbs, ui, Cli, UiFrame};
+    #[cfg(windows)]
+    use crate::{CaptureBackend, PresentMode};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(not(windows), allow(dead_code))] // the loopback rig is Windows only
     enum Mode {
         /// Loopback rig drawing through GPUI's image element.
         LoopbackImage,
@@ -266,15 +296,18 @@ mod app {
 
     pub fn run(cli: &Cli) -> Result<()> {
         let (ui_tx, ui_rx) = sync_channel::<UiFrame>(2);
-        let (win_tx, win_rx) = channel::<isize>();
+        let (win_tx, win_rx) = channel::<NativeWindow>();
         let placement: SharedPlacement = Arc::new(Mutex::new(Placement::default()));
         let config = ViewerConfig::load();
 
+        #[cfg(windows)]
         let mode = match (cli.loopback, cli.present) {
             (false, _) => Mode::Remote,
             (true, PresentMode::Gpui) => Mode::LoopbackImage,
             (true, PresentMode::D3d) => Mode::LoopbackD3d,
         };
+        #[cfg(not(windows))]
+        let mode = Mode::Remote;
         let defaults = SessionDefaults {
             pin: cli.pin.clone(),
             password: cli.password.clone(),
@@ -287,47 +320,12 @@ mod app {
             vsync: !cli.no_vsync,
         };
 
+        #[cfg(windows)]
         if mode != Mode::Remote {
-            let upscale = cli
-                .upscale
-                .as_deref()
-                .map(|s| -> Result<(u32, u32)> {
-                    let (w, h) = s
-                        .split_once('x')
-                        .context("upscale must look like 3840x2160")?;
-                    Ok((w.parse()?, h.parse()?))
-                })
-                .transpose()?;
-            let output = match cli.present {
-                PresentMode::Gpui => Output::Gpui(ui_tx),
-                PresentMode::D3d => Output::D3d {
-                    window: win_rx,
-                    placement: placement.clone(),
-                    vsync: !cli.no_vsync,
-                },
-            };
-            let config = pipeline::Config {
-                monitor: cli.monitor,
-                backend: match cli.capture {
-                    CaptureBackend::Auto => Backend::Auto,
-                    CaptureBackend::Dxgi => Backend::Dxgi,
-                    CaptureBackend::Gdi => Backend::Gdi,
-                },
-                fps: defaults.fps,
-                bitrate_kbps: defaults.bitrate_kbps,
-                upscale,
-                hardware_only: cli.hardware_only,
-                output,
-            };
-            std::thread::Builder::new()
-                .name("pipeline".into())
-                .spawn(move || {
-                    if let Err(err) = pipeline::run(config) {
-                        tracing::error!(%err, "pipeline stopped");
-                        std::process::exit(1);
-                    }
-                })?;
+            start_loopback(cli, &defaults, ui_tx, win_rx, placement.clone())?;
         }
+        #[cfg(not(windows))]
+        drop((ui_tx, win_rx));
 
         let title = if mode == Mode::Remote {
             "PeetConnect".to_string()
@@ -353,6 +351,8 @@ mod app {
                             title: Some(title.into()),
                             ..Default::default()
                         }),
+                        // Names the desktop entry, for the icon and the task bar on Linux.
+                        app_id: Some("peetconnect".into()),
                         // Composition modes draw video underneath GPUI, through a transparent hole.
                         window_background: if mode.uses_composition() {
                             WindowBackgroundAppearance::Transparent
@@ -382,14 +382,67 @@ mod app {
         Ok(())
     }
 
+    /// Starts the capture, encode, decode and present rig on a thread of its own.
+    #[cfg(windows)]
+    fn start_loopback(
+        cli: &Cli,
+        defaults: &SessionDefaults,
+        ui_tx: std::sync::mpsc::SyncSender<UiFrame>,
+        win_rx: Receiver<NativeWindow>,
+        placement: SharedPlacement,
+    ) -> Result<()> {
+        use peet_capture::windows::Backend;
+
+        let upscale = cli
+            .upscale
+            .as_deref()
+            .map(|s| -> Result<(u32, u32)> {
+                let (w, h) = s
+                    .split_once('x')
+                    .context("upscale must look like 3840x2160")?;
+                Ok((w.parse()?, h.parse()?))
+            })
+            .transpose()?;
+        let output = match cli.present {
+            PresentMode::Gpui => Output::Gpui(ui_tx),
+            PresentMode::D3d => Output::D3d {
+                window: win_rx,
+                placement,
+                vsync: !cli.no_vsync,
+            },
+        };
+        let config = pipeline::Config {
+            monitor: cli.monitor,
+            backend: match cli.capture {
+                CaptureBackend::Auto => Backend::Auto,
+                CaptureBackend::Dxgi => Backend::Dxgi,
+                CaptureBackend::Gdi => Backend::Gdi,
+            },
+            fps: defaults.fps,
+            bitrate_kbps: defaults.bitrate_kbps,
+            upscale,
+            hardware_only: cli.hardware_only,
+            output,
+        };
+        std::thread::Builder::new()
+            .name("pipeline".into())
+            .spawn(move || {
+                if let Err(err) = pipeline::run(config) {
+                    tracing::error!(%err, "pipeline stopped");
+                    std::process::exit(1);
+                }
+            })?;
+        Ok(())
+    }
+
     #[allow(clippy::struct_excessive_bools)] // independent UI flags, not a state machine
     struct Viewer {
         mode: Mode,
         screen: Screen,
         rx: Receiver<UiFrame>,
         /// Loopback only: hands the window handle to the pipeline thread once.
-        win_tx: Option<Sender<isize>>,
-        hwnd: Option<isize>,
+        win_tx: Option<Sender<NativeWindow>>,
+        native: Option<NativeWindow>,
         placement: SharedPlacement,
         shared: Arc<RemoteShared>,
         config: ViewerConfig,
@@ -449,6 +502,8 @@ mod app {
         /// Last clipboard text seen locally, so we only push changes and never echo.
         last_clipboard: Option<String>,
         clipboard_checked: Instant,
+        #[cfg(target_os = "linux")]
+        clipboard: Option<crate::clipboard::LocalClipboard>,
     }
 
     impl Viewer {
@@ -456,7 +511,7 @@ mod app {
         fn new(
             mode: Mode,
             rx: Receiver<UiFrame>,
-            win_tx: Sender<isize>,
+            win_tx: Sender<NativeWindow>,
             placement: SharedPlacement,
             config: ViewerConfig,
             defaults: SessionDefaults,
@@ -473,7 +528,7 @@ mod app {
                 screen: Screen::Home,
                 rx,
                 win_tx: Some(win_tx),
-                hwnd: None,
+                native: None,
                 placement,
                 shared: Arc::new(RemoteShared::default()),
                 config,
@@ -512,6 +567,8 @@ mod app {
                 status: "starting".into(),
                 last_clipboard: None,
                 clipboard_checked: Instant::now(),
+                #[cfg(target_os = "linux")]
+                clipboard: crate::clipboard::LocalClipboard::open(),
             }
         }
 
@@ -519,7 +576,7 @@ mod app {
         /// `name` is the discovered or saved name; the user's own name for the host, if any,
         /// is what the session shows.
         fn connect(&mut self, target: String, name: String) {
-            let Some(hwnd) = self.hwnd else {
+            let Some(native) = self.native else {
                 self.pending = Some((target, name));
                 return;
             };
@@ -538,8 +595,8 @@ mod app {
             } else {
                 name
             };
-            let (win_tx, win_rx) = channel::<isize>();
-            let _ = win_tx.send(hwnd);
+            let (win_tx, win_rx) = channel::<NativeWindow>();
+            let _ = win_tx.send(native);
             let shared = Arc::new(RemoteShared::default());
             self.shared = shared.clone();
             self.last_error = None;
@@ -671,6 +728,24 @@ mod app {
         /// (checked a few times a second while the window is active) are pushed to the host.
         /// `last_clipboard` tracks both directions so nothing bounces back and forth.
         fn sync_clipboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+            #[cfg(target_os = "linux")]
+            if let Some(clipboard) = &mut self.clipboard {
+                if let Some(text) = self.shared.take_clipboard() {
+                    if self.last_clipboard.as_deref() != Some(text.as_str()) {
+                        clipboard.set(text.clone());
+                        self.last_clipboard = Some(text);
+                    }
+                }
+                // Only what is copied from here on, and only while connected.
+                if let Some(text) = clipboard.take_copied(self.shared.status().connected) {
+                    let new = self.last_clipboard.as_deref() != Some(text.as_str());
+                    if new {
+                        self.last_clipboard = Some(text.clone());
+                        self.shared.push_clipboard(text);
+                    }
+                }
+                return;
+            }
             if let Some(text) = self.shared.take_clipboard() {
                 if self.last_clipboard.as_deref() != Some(text.as_str()) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -796,19 +871,22 @@ mod app {
         /// Learns the native window handle once. Loopback hands it straight to the pipeline
         /// thread; remote sessions get it when they start.
         fn publish_window_handle(&mut self, window: &Window) {
-            if self.hwnd.is_some() {
+            if self.native.is_some() {
                 return;
             }
-            let Ok(handle) = HasWindowHandle::window_handle(window) else {
-                return;
+            let native = match native_window(window) {
+                Ok(native) => native,
+                Err(problem) => {
+                    // Nothing to be done about it: say so instead of leaving a black screen.
+                    self.last_error = Some(problem.into());
+                    self.pending = None;
+                    return;
+                }
             };
-            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                let hwnd = win32.hwnd.get();
-                self.hwnd = Some(hwnd);
-                if self.mode != Mode::Remote {
-                    if let Some(tx) = self.win_tx.take() {
-                        let _ = tx.send(hwnd);
-                    }
+            self.native = Some(native);
+            if self.mode != Mode::Remote {
+                if let Some(tx) = self.win_tx.take() {
+                    let _ = tx.send(native);
                 }
             }
         }
@@ -969,7 +1047,16 @@ mod app {
             if m.platform {
                 mods.push(peet_input::keys::lookup("win").unwrap());
             }
-            if let Some(key) = peet_input::keys::lookup(&ks.key) {
+            let mut key = peet_input::keys::lookup(&ks.key);
+            // On Linux GPUI names the symbol typed (`!`), without Shift, rather than the key.
+            // Plain text goes as text below, but a shortcut has to be keys.
+            if key.is_none() && (m.control || m.alt || m.platform) {
+                if let Some(base) = shifted_from(&ks.key) {
+                    key = peet_input::keys::lookup(base);
+                    mods.push(peet_input::keys::lookup("shift").unwrap());
+                }
+            }
+            if let Some(key) = key {
                 for k in &mods {
                     self.send_key(*k, true);
                 }
@@ -1079,12 +1166,18 @@ mod app {
             let mut h = remote.1 as f32 / scale + BAR_PX;
             if let Some(display) = window.display(cx) {
                 let d = display.bounds().size;
-                w = w.min(f32::from(d.width) - 16.0);
-                h = h.min(f32::from(d.height) - 80.0);
+                // On Wayland GPUI divides by the scale rounded up.
+                let fix = if cfg!(target_os = "linux") {
+                    scale.ceil() / scale
+                } else {
+                    1.0
+                };
+                w = w.min(f32::from(d.width) * fix - 16.0);
+                h = h.min(f32::from(d.height) * fix - 80.0);
             }
             tracing::debug!(?area, ?remote, w, h, "resizing viewer to the host window");
             sync.self_resize_until = Some(now + SELF_RESIZE_GRACE);
-            window.resize(size(px(w.max(200.0)), px(h.max(150.0))));
+            resize_viewer(window, cx, w.max(200.0), h.max(150.0));
         }
 
         fn toggle_match_size(&mut self) {
@@ -3109,14 +3202,67 @@ mod app {
         }
     }
 
+    /// What the presenter attaches to.
+    #[cfg(windows)]
+    fn native_window(window: &Window) -> Result<NativeWindow, &'static str> {
+        match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(win32)) => Ok(win32.hwnd.get()),
+            _ => Err("this window cannot show video"),
+        }
+    }
+
+    /// What the presenter attaches to.
+    #[cfg(target_os = "linux")]
+    fn native_window(window: &Window) -> Result<NativeWindow, &'static str> {
+        match (
+            HasDisplayHandle::display_handle(window).map(|h| h.as_raw()),
+            HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
+        ) {
+            (Ok(RawDisplayHandle::Wayland(display)), Ok(RawWindowHandle::Wayland(surface))) => {
+                Ok(NativeWindow {
+                    display: display.display.as_ptr() as usize,
+                    surface: surface.surface.as_ptr() as usize,
+                })
+            }
+            _ => Err("showing a remote screen needs a Wayland session; this is X11"),
+        }
+    }
+
     /// Distance from a point to a rectangle (zero inside).
-    fn rect_distance(r: windows::Win32::Foundation::RECT, x: f64, y: f64) -> f64 {
+    fn rect_distance(r: Edges, x: f64, y: f64) -> f64 {
         let dx = (f64::from(r.left) - x).max(0.0).max(x - f64::from(r.right));
         let dy = (f64::from(r.top) - y).max(0.0).max(y - f64::from(r.bottom));
         dx.hypot(dy)
     }
 
-    /// Translates a GPUI mouse button to the protocol's.
+    /// The key that types `symbol` with Shift, on a US keyboard.
+    fn shifted_from(symbol: &str) -> Option<&'static str> {
+        Some(match symbol {
+            "!" => "1",
+            "@" => "2",
+            "#" => "3",
+            "$" => "4",
+            "%" => "5",
+            "^" => "6",
+            "&" => "7",
+            "*" => "8",
+            "(" => "9",
+            ")" => "0",
+            "_" => "-",
+            "+" => "=",
+            "{" => "[",
+            "}" => "]",
+            "|" => "\\",
+            ":" => ";",
+            "\"" => "'",
+            "<" => ",",
+            ">" => ".",
+            "?" => "/",
+            "~" => "`",
+            _ => return None,
+        })
+    }
+
     /// State for keeping the viewer and a shown host window the same size.
     #[derive(Debug, Default)]
     struct SizeSync {
@@ -3129,6 +3275,45 @@ mod app {
         self_resize_until: Option<Instant>,
         /// The window and remote size the two were last matched at.
         fitted: Option<(peet_proto::WindowId, (u32, u32))>,
+    }
+
+    /// How long the compositor gets to answer a change of size.
+    const COMPOSITOR_ANSWERS: Duration = Duration::from_millis(100);
+
+    /// Gives the viewer's window a content size of `w` by `h` logical pixels.
+    fn resize_viewer(window: &mut Window, cx: &mut Context<Viewer>, w: f32, h: f32) {
+        let scale = window.scale_factor();
+        if cfg!(not(target_os = "linux")) {
+            window.resize(size(px(w), px(h)));
+            return;
+        }
+        // GPUI tells the compositor the new size in device pixels, where Wayland wants
+        // logical ones. Asking for less makes the announced size right and the contents too
+        // small, until the compositor next configures the window and they take its size.
+        // Asking for the decorations again makes it do that.
+        let asked = size(px(w / scale), px(h / scale));
+        window.resize(asked);
+        cx.spawn_in(window, async move |_, cx| {
+            let timers = cx.background_executor().clone();
+            timers.timer(COMPOSITOR_ANSWERS).await;
+            // A message from the compositor that crossed with ours, as when the window has only
+            // just opened, puts the old size back on the frame but not on the contents.
+            let _ = cx.update(|window, _| {
+                if window.viewport_size() == asked {
+                    window.resize(asked);
+                    window.refresh();
+                }
+            });
+            if (scale - 1.0).abs() < f32::EPSILON {
+                return;
+            }
+            timers.timer(COMPOSITOR_ANSWERS).await;
+            let _ = cx.update(|window, _| {
+                window.request_decorations(WindowDecorations::Client);
+                window.request_decorations(WindowDecorations::Server);
+            });
+        })
+        .detach();
     }
 
     /// Sizes within a couple of pixels count as equal (DPI rounding).
@@ -3159,6 +3344,14 @@ mod app {
     impl Drop for Viewer {
         fn drop(&mut self) {
             self.shared.quit();
+            // The session draws on this window's connection to the compositor, which goes away
+            // next. If the session is stuck, end here and leave the window to the system: using
+            // it after it is gone would crash.
+            #[cfg(target_os = "linux")]
+            if !crate::present::close_window(Duration::from_secs(3)) {
+                tracing::warn!("the video did not stop in time; exiting");
+                std::process::exit(0);
+            }
         }
     }
 
@@ -3179,7 +3372,7 @@ mod app {
             }
             if self.mode == Mode::Remote {
                 if let Some((target, name)) = self.pending.take() {
-                    if self.hwnd.is_some() {
+                    if self.native.is_some() {
                         self.connect(target, name);
                     } else {
                         self.pending = Some((target, name));
@@ -3247,6 +3440,7 @@ mod app {
                                 y: to_px(bounds.origin.y),
                                 width: to_px(bounds.size.width),
                                 height: to_px(bounds.size.height),
+                                scale,
                             };
                             if let Ok(mut p) = placement.lock() {
                                 *p = next;

@@ -8,11 +8,11 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+peet-control.workspace = true
 peet-core.workspace = true
 peet-input.workspace = true
 peet-proto.workspace = true
 peet-tailscale.workspace = true
-peet-update.workspace = true
 
 anyhow.workspace = true
 base64.workspace = true
@@ -24,7 +24,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-peet-control.workspace = true
+peet-update.workspace = true
 
 [build-dependencies]
 peet-winres.workspace = true
