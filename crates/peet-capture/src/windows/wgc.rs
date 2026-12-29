@@ -13,7 +13,7 @@
 //! caller can restart its encoder.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, HRESULT};
@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -150,6 +151,16 @@ pub fn wgc_supported() -> bool {
 }
 
 fn init_winrt() {
+    // Windows unloads the capture library once the last thread that set up WinRT has ended,
+    // while the `windows` crate keeps calling through the pointers it got from it. Holding the
+    // multithreaded apartment open for good keeps the library loaded.
+    static KEEP_LOADED: Once = Once::new();
+    KEEP_LOADED.call_once(|| {
+        // SAFETY: no preconditions. The cookie, which would undo it, is dropped on purpose.
+        if let Err(err) = unsafe { CoIncrementMTAUsage() } {
+            tracing::warn!(%err, "cannot keep Windows.Graphics.Capture loaded");
+        }
+    });
     // SAFETY: per-thread apartment initialisation. RPC_E_CHANGED_MODE (an STA thread) is
     // fine: the frame pool is free-threaded and works from either apartment.
     let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
@@ -529,6 +540,9 @@ fn configure(
         }
     }
     if let Some(interval) = options.min_interval {
+        // A little less than asked for. Pictures of a 60 Hz display come 1/60 s apart give or
+        // take, and with exactly that as the bound the ones a hair early are dropped.
+        let interval = interval * 9 / 10;
         let ticks = i64::try_from(interval.as_nanos() / 100).unwrap_or(i64::MAX);
         match session.SetMinUpdateInterval(TimeSpan { Duration: ticks }) {
             Ok(()) => applied.min_interval = true,
@@ -553,4 +567,20 @@ fn next_frame(
 /// Rounds down to an even, non-negative size; H.264 needs even dimensions.
 fn even(value: i32) -> u32 {
     value.max(0).cast_unsigned() & !1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The host captures from short-lived threads, and the `windows` crate remembers the capture
+    /// library's entry points between them, so the library must outlive every one of them.
+    #[test]
+    fn the_capture_library_outlives_the_thread_that_loaded_it() {
+        for _ in 0..3 {
+            std::thread::spawn(wgc_supported)
+                .join()
+                .expect("asking whether capture is supported");
+        }
+    }
 }
