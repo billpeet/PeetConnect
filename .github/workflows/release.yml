@@ -117,10 +117,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - *version
+      # By name: a run also stores Docker's build records, which don't belong in a release and
+      # can fail to download.
       - uses: actions/download-artifact@v4
         with:
+          name: windows
           path: target/dist
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: target/dist
       - name: Sign the update manifest
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
