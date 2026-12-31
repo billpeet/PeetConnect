@@ -36,6 +36,9 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+pub use linux::wait_until_released;
+
 /// Injects synthetic input into the current desktop session.
 #[derive(Debug, Default)]
 pub struct Injector {

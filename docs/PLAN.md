@@ -1496,11 +1496,13 @@ the compositor offers.
   keys for the text; a complete one with those keys replaced works.
 - Every program gets the keymap in use, focused or not. One made of the characters to type would
   tell them all which ones a password has, so ASCII is always in it, and others are added.
+- Changing the current keyboard does not send programs the new one's modifiers. The host sends them
+  before a key that follows text or a pause, or the layout group and Caps Lock would be wrong.
 - A window that changes between a picture and the request for the next one is not copied until
   something changes again. Displays are. So the host asks for a window once more after 0.7 s.
 - It copies single windows while the screen is locked. The host does not pass them on.
-- There are no minimised windows. Windows on another workspace can be captured; those behind another
-  one of their group count as minimised.
+- There are no minimised windows. Windows on another workspace can be captured, but as a
+  still: they are not drawn there. Those behind another one of their group count as minimised.
 
 **Tested** on 0.57.2: a laptop with an Intel GPU (1920x1200 at 133 %) for capture, encoding and the
 viewer; and in a nested session, with programs on Wayland and X11, for input, text, shortcuts, a

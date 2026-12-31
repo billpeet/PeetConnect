@@ -48,7 +48,7 @@ const ASCII: [&str; 2] = [
 /// Different characters beyond ASCII one keymap of the text keyboard can hold: one on each key,
 /// with AltGr.
 pub(crate) const TEXT_KEY_COUNT: usize = 47;
-/// How long after its last key the text keyboard is taken to still be the one in use.
+/// How long after its last key a keyboard is taken to still be the one in use.
 const IN_USE: Duration = Duration::from_millis(500);
 
 /// Milliseconds on a clock of our own, as input events carry.
@@ -128,7 +128,9 @@ impl Drop for Keyboard {
 pub(crate) struct Keys {
     keyboard: Keyboard,
     state: xkb::State,
-    sent: (u32, u32, u32, u32),
+    /// The modifiers as last sent.
+    sent: Option<(u32, u32, u32, u32)>,
+    used: Instant,
 }
 
 // SAFETY: the state holds the only references to its keymap and context (`Keys::new` makes and
@@ -168,13 +170,26 @@ impl Keys {
         let mut keys = Self {
             keyboard,
             state,
-            sent: (0, 0, 0, 0),
+            sent: None,
+            used: Instant::now(),
         };
         keys.send_modifiers();
         Ok(keys)
     }
 
+    /// Makes this the current keyboard again, after another one was used. Hyprland switches by
+    /// itself, but leaves programs with the other one's layout group, Caps Lock and the like.
+    pub fn resume(&mut self) {
+        self.sent = None;
+        self.send_modifiers();
+    }
+
     pub fn key(&mut self, key: u32, pressed: bool) {
+        // Whether another one was used meanwhile, on the computer itself say, we are not told.
+        if self.used.elapsed() >= IN_USE {
+            self.resume();
+        }
+        self.used = Instant::now();
         let direction = if pressed {
             xkb::KeyDirection::Down
         } else {
@@ -192,8 +207,8 @@ impl Keys {
             self.state.serialize_mods(xkb::STATE_MODS_LOCKED),
             self.state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
         );
-        if current != self.sent {
-            self.sent = current;
+        if self.sent != Some(current) {
+            self.sent = Some(current);
             let (depressed, latched, locked, layout) = current;
             self.keyboard
                 .0

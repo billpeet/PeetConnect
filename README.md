@@ -300,6 +300,8 @@ On Hyprland:
 - If you turned on `ecosystem:enforce_permissions`, allow the host `screencopy`, or viewers see
   "permission denied" instead of the screen. Rules for `keyboard` go by the name of the device: if
   yours deny unknown ones, allow `hl-virtual-keyboard.*`, or typing does nothing.
+- If the host is killed while a viewer holds a key down, Hyprland keeps it down. Setting
+  `input:virtualkeyboard:release_pressed_on_close` prevents that.
 - While the screen is locked, viewers see the lock screen but no single windows.
 - Text typed with `peet type` or by an agent goes through a keyboard whose layout has the characters
   beyond ASCII that it needs, and Hyprland tells every program the layout in use. Do not type

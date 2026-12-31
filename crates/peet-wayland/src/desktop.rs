@@ -482,6 +482,14 @@ impl Desktop {
         self.window(id).is_some()
     }
 
+    /// Whether a window has the focus. `false` when that is not known.
+    pub fn is_active(&self, id: u64) -> bool {
+        match &self.hyprland {
+            Some(h) => h.socket().and_then(|s| s.active()).ok().flatten() == Some(id),
+            None => self.window(id).is_some_and(|w| w.active),
+        }
+    }
+
     /// Restores a window if minimised and makes it the active one. Does nothing when it already
     /// is, so an open menu survives.
     pub fn focus_window(&self, id: u64) -> Result<(), Error> {
@@ -596,8 +604,9 @@ impl Desktop {
         let device = if self.hyprland.is_some() {
             Device::Virtual {
                 pointer: self.virtual_pointer()?,
-                keys: self.keys()?,
+                keys: Box::new(self.keys()?),
                 text: None,
+                typed: false,
             }
         } else {
             Device::Kwin(self.input_device()?)
@@ -892,9 +901,12 @@ enum Device {
     Kwin(OrgKdeKwinFakeInput),
     Virtual {
         pointer: VirtualPointer,
-        keys: Keys,
+        // Boxed: it is much bigger than KWin's.
+        keys: Box<Keys>,
         /// Made for the first text.
         text: Option<TextKeys>,
+        /// Text was typed since the last key.
+        typed: bool,
     },
 }
 
@@ -955,9 +967,10 @@ impl FakeInput {
     /// before that, to follow a change of the keymap.
     pub fn prepare_keysyms(&mut self, keysyms: &[u32]) -> Result<bool, Error> {
         let desktop = self.desktop.clone();
-        let Device::Virtual { text, .. } = self.device() else {
+        let Device::Virtual { text, typed, .. } = self.device() else {
             return Ok(false);
         };
+        *typed = true;
         let text = match text {
             Some(text) => text,
             none => none.insert(TextKeys::new(desktop.virtual_keyboard()?)),
@@ -965,6 +978,20 @@ impl FakeInput {
         let settle = text.prepare(keysyms)?;
         desktop.flush()?;
         Ok(settle)
+    }
+
+    /// Gets ready for [`key`](Self::key) after text was typed. Returns whether programs need a
+    /// moment before that, to follow the change of the keymap.
+    pub fn prepare_keys(&mut self) -> Result<bool, Error> {
+        let Device::Virtual { keys, typed, .. } = self.device() else {
+            return Ok(false);
+        };
+        if !std::mem::take(typed) {
+            return Ok(false);
+        }
+        keys.resume();
+        self.desktop.flush()?;
+        Ok(true)
     }
 
     /// How many keysyms one keymap has room for.

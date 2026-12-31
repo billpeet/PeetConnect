@@ -1,7 +1,8 @@
 //! Injection through KWin's fake input protocol, or Hyprland's virtual pointer and keyboard.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use peet_proto::{InputEvent, MouseButton};
 use peet_wayland::{Desktop, FakeInput};
@@ -14,7 +15,19 @@ const WAYLAND_NOTCH: f64 = 15.0;
 
 /// How long applications get to follow a new keymap. X11 ones hear of it from Xwayland, and look
 /// it up after the first key has already arrived.
-const KEYMAP_SETTLES: std::time::Duration = std::time::Duration::from_millis(30);
+const KEYMAP_SETTLES: Duration = Duration::from_millis(30);
+
+/// Injectors that have a device, and so perhaps something pressed.
+static HOLDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits until every injector has let go of what it held, for a process about to end: a key that
+/// is down then may stay down. Hyprland does not release those of a program that went away.
+pub fn wait_until_released(patience: Duration) {
+    let deadline = Instant::now() + patience;
+    while HOLDING.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 /// Holds one virtual input device, and lets go of whatever is still pressed when dropped: a
 /// viewer that vanishes mid-drag must not leave the desktop with a button stuck down.
@@ -30,7 +43,7 @@ impl LinuxInjector {
         match self.apply(event, stop) {
             // The compositor restarted. Nothing is pressed on the new one.
             Err(InputError::Compositor(peet_wayland::Error::Lost(_))) => {
-                self.device = None;
+                self.unplug();
                 self.keys.clear();
                 self.buttons.clear();
                 self.apply(event, stop)
@@ -39,10 +52,20 @@ impl LinuxInjector {
         }
     }
 
+    fn unplug(&mut self) {
+        if self.device.take().is_some() {
+            HOLDING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn apply(&mut self, event: &InputEvent, stop: &AtomicBool) -> Result<(), InputError> {
         let device = match &mut self.device {
             Some(device) => device,
-            empty => empty.insert(Desktop::get()?.fake_input()?),
+            empty => {
+                let device = Desktop::get()?.fake_input()?;
+                HOLDING.fetch_add(1, Ordering::AcqRel);
+                empty.insert(device)
+            }
         };
         match event {
             InputEvent::MouseMove { x, y } => device.move_to(*x, *y)?,
@@ -74,6 +97,9 @@ impl LinuxInjector {
                 // Applications repeat held keys by themselves, so repeats from the viewer
                 // stop here.
                 if note(&mut self.keys, code, *pressed) {
+                    if device.prepare_keys()? {
+                        std::thread::sleep(KEYMAP_SETTLES);
+                    }
                     device.key(code, *pressed)?;
                 }
             }
@@ -97,7 +123,7 @@ impl LinuxInjector {
                         device.keysym(*keysym, false)?;
                         // On KWin characters outside the keyboard layout each switch the keymap;
                         // give applications time to follow.
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                 }
             }
@@ -116,6 +142,7 @@ impl Drop for LinuxInjector {
                 let _ = device.button(*button, false);
             }
         }
+        self.unplug();
     }
 }
 

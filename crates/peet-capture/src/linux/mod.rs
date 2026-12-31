@@ -134,7 +134,7 @@ impl PaintedPointer {
             return None;
         }
         self.checked = Instant::now();
-        let shown = window.is_none_or(|id| desktop.window(id).is_some_and(|w| w.active));
+        let shown = window.is_none_or(|id| desktop.is_active(id));
         self.tell(shown)
     }
 

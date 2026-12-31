@@ -20,6 +20,7 @@ pub fn end(result: anyhow::Result<()>) -> ! {
             1
         }
     };
+    peet_input::wait_until_released(std::time::Duration::from_millis(500));
     let _ = std::io::Write::flush(&mut std::io::stdout());
     // SAFETY: no preconditions.
     unsafe { _exit(code) }

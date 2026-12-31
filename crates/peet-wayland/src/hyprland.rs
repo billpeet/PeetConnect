@@ -241,11 +241,16 @@ impl Hyprland {
         }
     }
 
+    /// The window that has the focus.
+    pub fn active(&self) -> Result<Option<u64>, Error> {
+        let active: Active = self.ask("activewindow")?;
+        Ok(active.stable_id.as_deref().and_then(window_id))
+    }
+
     pub fn focus(&self, id: u64) -> Result<(), Error> {
         let window = selector(&self.client(id)?.address)?;
-        // Asked now: what was active a moment ago is not where typing would go.
-        let active = self.ask::<Active>("activewindow")?.stable_id;
-        if active.as_deref().and_then(window_id) == Some(id) {
+        // Not from the list: it tells who had the focus last, even if nobody has it now.
+        if self.active()? == Some(id) {
             return Ok(());
         }
         self.dispatch(&format!("hl.dsp.focus({{ window = \"{window}\" }})"))
@@ -357,17 +362,23 @@ fn keyboard_state(keyboards: &[Keyboard]) -> KeyboardState {
     };
     let layout =
         |k: &Keyboard| u32::try_from(k.active_layout_index.as_u64().unwrap_or(0)).unwrap_or(0);
-    // After a virtual one was used, none of the real ones is marked.
+    let state = |k: &Keyboard| KeyboardState {
+        layout: layout(k),
+        caps_lock: k.caps_lock,
+        num_lock: k.num_lock,
+    };
+    if let Some(main) = real().find(|k| k.main) {
+        return state(main);
+    }
+    // None of them is marked once a virtual one was used. Power buttons and the like count as
+    // keyboards, so take whatever is switched on at any.
     real()
-        .find(|k| k.main)
-        .or_else(|| real().find(|k| layout(k) > 0))
-        .or_else(|| real().next())
-        .map(|k| KeyboardState {
-            layout: layout(k),
-            caps_lock: k.caps_lock,
-            num_lock: k.num_lock,
+        .map(state)
+        .fold(KeyboardState::default(), |a, b| KeyboardState {
+            layout: a.layout.max(b.layout),
+            caps_lock: a.caps_lock || b.caps_lock,
+            num_lock: a.num_lock || b.num_lock,
         })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -416,10 +427,10 @@ mod tests {
         let state = devices(
             r#"{"keyboards": [
                 {"name": "power-button", "active_layout_index": "none", "main": false},
-                {"name": "usb-keyboard", "active_layout_index": 2, "main": false},
+                {"name": "usb-keyboard", "active_layout_index": 2, "numLock": true, "main": false},
                 {"name": "hl-virtual-keyboard-peet-host", "active_layout_index": 0, "main": true}]}"#,
         );
-        assert_eq!(state.layout, 2);
+        assert_eq!((state.layout, state.num_lock), (2, true));
         assert_eq!(devices(r#"{"keyboards": []}"#), KeyboardState::default());
     }
 
