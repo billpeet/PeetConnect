@@ -59,7 +59,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::clipboard::Clipboard;
 use crate::hyprland::{self, Hyprland};
 use crate::layout::{self, Output};
-use crate::virtual_input::{self, Keys, TextKeys, VirtualPointer};
+use crate::virtual_input::{self, Keyboard, Keys, TextKeys, VirtualPointer};
 
 /// `org_kde_kwin_fake_input` with `keyboard_keysym` (version 6), newer than the copy in
 /// `wayland-protocols-plasma`.
@@ -92,11 +92,14 @@ pub enum Error {
     Lost(String),
     /// The compositor does not offer an interface to this program.
     #[error(
-        "the compositor does not offer {0}. PeetConnect's host needs Hyprland 0.54 or later, or \
+        "the compositor does not offer {0}. PeetConnect's host needs Hyprland 0.57 or later, or \
          KDE Plasma 6 (Wayland) and its .desktop file (peetconnect-host.desktop) installed with \
          this executable's path"
     )]
     Missing(&'static str),
+    /// It offers what we need, but not in a way that can be used.
+    #[error("Hyprland {0} is too old for PeetConnect's host, which needs 0.57 or later")]
+    TooOld(String),
     #[error("the compositor refused: {0}")]
     Refused(String),
     #[error("{0} not found")]
@@ -210,8 +213,8 @@ pub(crate) struct Events {
 
 /// What a connection to Hyprland has instead of KWin's protocols.
 struct OnHyprland {
-    /// `None` when its socket was not found.
-    socket: Option<Hyprland>,
+    /// `None` until it is found: it may come up later than the display.
+    socket: Mutex<Option<Arc<Hyprland>>>,
     toplevels: bool,
     /// Whether [`ScreenCopy`](crate::ScreenCopy) works.
     copies: bool,
@@ -220,10 +223,12 @@ struct OnHyprland {
 }
 
 impl OnHyprland {
-    fn socket(&self) -> Result<&Hyprland, Error> {
-        self.socket
-            .as_ref()
-            .ok_or(Error::Missing("Hyprland's socket"))
+    fn socket(&self) -> Result<Arc<Hyprland>, Error> {
+        let mut socket = self.socket.lock().expect("socket poisoned");
+        if let Some(socket) = socket.as_ref() {
+            return Ok(socket.clone());
+        }
+        Ok(socket.insert(Arc::new(Hyprland::find()?)).clone())
     }
 }
 
@@ -231,7 +236,7 @@ impl OnHyprland {
 #[allow(dead_code)] // held, not used
 enum Presence {
     Kwin(OrgKdeKwinFakeInput),
-    Virtual(VirtualPointer, ZwpVirtualKeyboardV1),
+    Virtual(VirtualPointer, Keyboard),
 }
 
 /// The process's connection to the compositor.
@@ -303,9 +308,7 @@ impl Desktop {
             .then(|| {
                 let toplevels: Option<ExtForeignToplevelListV1> = globals.bind(&qh, 1..=1, ()).ok();
                 OnHyprland {
-                    socket: Hyprland::find()
-                        .inspect_err(|err| tracing::warn!(%err, "no control of Hyprland"))
-                        .ok(),
+                    socket: Mutex::default(),
                     toplevels: toplevels.is_some(),
                     copies: interfaces
                         .iter()
@@ -378,7 +381,7 @@ impl Desktop {
     /// thing it does not offer.
     pub fn ready(&self) -> Result<(), Error> {
         if let Some(h) = &self.hyprland {
-            h.socket()?;
+            h.socket()?.check_version()?;
             for (offered, protocol) in [
                 (h.copies, "ext_image_copy_capture_manager_v1"),
                 (h.toplevels, "ext_foreign_toplevel_list_v1"),
@@ -414,7 +417,7 @@ impl Desktop {
     /// Whether the screen is locked. `None` where the compositor does not tell.
     pub fn locked(&self) -> Option<Result<bool, Error>> {
         let h = self.hyprland.as_ref()?;
-        Some(h.socket().and_then(Hyprland::locked))
+        Some(h.socket().and_then(|s| s.locked()))
     }
 
     /// Enabled outputs, primary first, then left to right. Hyprland knows no primary one; there
@@ -457,7 +460,7 @@ impl Desktop {
             if !self.shared.lock().is_open(id) {
                 return None;
             }
-            let clients = h.socket().and_then(Hyprland::clients).ok()?;
+            let clients = h.socket().and_then(|s| s.clients()).ok()?;
             let client = clients.iter().find(|c| c.id() == Some(id))?;
             let state = self.shared.lock();
             return state.describe_client(client, &state.outputs());
@@ -469,6 +472,14 @@ impl Desktop {
             .values()
             .find(|w| w.ready && window_id(&w.uuid) == id)
             .and_then(|w| w.describe(&outputs))
+    }
+
+    /// Whether a window is still there, even if nothing else can be told of it right now.
+    pub fn is_open(&self, id: u64) -> bool {
+        if self.hyprland.is_some() {
+            return self.shared.lock().is_open(id);
+        }
+        self.window(id).is_some()
     }
 
     /// Restores a window if minimised and makes it the active one. Does nothing when it already
@@ -501,15 +512,23 @@ impl Desktop {
             .hyprland
             .as_ref()
             .ok_or(Error::Missing("a way to resize windows"))?;
-        let (x, y) = {
-            let window = self
-                .window(id)
-                .ok_or_else(|| Error::NotFound(format!("window {id:#x}")))?;
-            (window.bounds.x, window.bounds.y)
+        let socket = h.socket()?;
+        // By the size it has in both units, so that it is measured as its bounds were.
+        let clients = socket.clients()?;
+        let (Some(client), Some(window)) =
+            (clients.iter().find(|c| c.id() == Some(id)), self.window(id))
+        else {
+            return Err(Error::NotFound(format!("window {id:#x}")));
         };
-        let scale = layout::scale_at(&self.outputs(), x, y);
-        let logical = |pixels: u32| (f64::from(pixels) / scale).round() as u32;
-        h.socket()?.resize(id, logical(width), logical(height))
+        let logical = |pixels: u32, frame: u32, bounds: u32| {
+            (f64::from(pixels) * f64::from(frame) / f64::from(bounds.max(1))).round() as u32
+        };
+        let frame = client.frame();
+        socket.resize(
+            id,
+            logical(width, frame.width, window.bounds.width),
+            logical(height, frame.height, window.bounds.height),
+        )
     }
 
     /// Turns on every display that is asleep. Returns whether any was.
@@ -585,7 +604,7 @@ impl Desktop {
         };
         self.flush()?;
         Ok(FakeInput {
-            device,
+            device: Some(device),
             desktop: self.clone(),
         })
     }
@@ -631,12 +650,12 @@ impl Desktop {
             .ok_or(Error::Missing("zwlr_virtual_pointer_manager_v1"))
     }
 
-    fn virtual_keyboard(&self) -> Result<ZwpVirtualKeyboardV1, Error> {
+    fn virtual_keyboard(&self) -> Result<Keyboard, Error> {
         self.hyprland
             .as_ref()
             .and_then(|h| h.keyboards.as_ref())
             .zip(self.seat.as_ref())
-            .map(|(m, seat)| m.create_virtual_keyboard(seat, &self.qh, ()))
+            .map(|(m, seat)| Keyboard(m.create_virtual_keyboard(seat, &self.qh, ())))
             .ok_or(Error::Missing("zwp_virtual_keyboard_manager_v1"))
     }
 
@@ -650,7 +669,7 @@ impl Desktop {
         for _ in 0..5 {
             // Hyprland gives a new keyboard the configured layout and makes it the current one,
             // whose keymap every program is sent; so we ask for that as a program would.
-            let proxy = self.virtual_keyboard()?;
+            let keyboard = self.virtual_keyboard()?;
             let answer = Arc::new(Answer::default());
             let listener = seat.get_keyboard(&self.qh, answer.clone());
             self.flush()?;
@@ -658,13 +677,10 @@ impl Desktop {
             if listener.version() >= 3 {
                 listener.release();
             }
-            match keymap? {
-                Some(keymap) => {
-                    let start = h.socket().map(Hyprland::keyboard).unwrap_or_default();
-                    return Keys::new(proxy, &keymap, start);
-                }
-                // Another session was typing text at that moment.
-                None => proxy.destroy(),
+            // `None` when another session was typing text at that moment.
+            if let Some(keymap) = keymap? {
+                let start = h.socket().map(|s| s.keyboard()).unwrap_or_default();
+                return Keys::new(keyboard, &keymap, start);
             }
         }
         Err(Error::Refused("the keyboard layout is not known".into()))
@@ -866,7 +882,8 @@ impl Drop for Screencast {
 /// A virtual pointer and keyboard.
 #[derive(Debug)]
 pub struct FakeInput {
-    device: Device,
+    /// Until it is dropped.
+    device: Option<Device>,
     desktop: Arc<Desktop>,
 }
 
@@ -882,11 +899,15 @@ enum Device {
 }
 
 impl FakeInput {
+    fn device(&mut self) -> &mut Device {
+        self.device.as_mut().expect("there until dropped")
+    }
+
     /// Moves the pointer to a virtual desktop pixel.
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<(), Error> {
         let outputs = self.desktop.outputs();
         if let Some((x, y)) = layout::to_logical(&outputs, x, y) {
-            match &self.device {
+            match self.device() {
                 Device::Kwin(proxy) => proxy.pointer_motion_absolute(x, y),
                 Device::Virtual { pointer, .. } => pointer.move_to(&outputs, x, y),
             }
@@ -896,7 +917,7 @@ impl FakeInput {
 
     /// `button` is an evdev code (`BTN_LEFT` is 0x110).
     pub fn button(&mut self, button: u32, pressed: bool) -> Result<(), Error> {
-        match &self.device {
+        match self.device() {
             Device::Kwin(proxy) => proxy.button(button, u32::from(pressed)),
             Device::Virtual { pointer, .. } => pointer.button(button, pressed),
         }
@@ -905,7 +926,7 @@ impl FakeInput {
 
     /// Scrolls, in the compositor's units (15 to a wheel notch); positive is down or right.
     pub fn scroll(&mut self, horizontal: bool, amount: f64) -> Result<(), Error> {
-        match &self.device {
+        match self.device() {
             Device::Kwin(proxy) => proxy.axis(u32::from(horizontal), amount),
             Device::Virtual { pointer, .. } => pointer.scroll(horizontal, amount),
         }
@@ -914,7 +935,7 @@ impl FakeInput {
 
     /// `key` is an evdev code (`KEY_ESC` is 1).
     pub fn key(&mut self, key: u32, pressed: bool) -> Result<(), Error> {
-        match &mut self.device {
+        match self.device() {
             Device::Kwin(proxy) => proxy.keyboard_key(key, u32::from(pressed)),
             Device::Virtual { keys, .. } => keys.key(key, pressed),
         }
@@ -922,8 +943,8 @@ impl FakeInput {
     }
 
     /// Whether [`keysym`](Self::keysym) works (not before Plasma 6.5).
-    pub fn has_keysym(&self) -> bool {
-        match &self.device {
+    pub fn has_keysym(&mut self) -> bool {
+        match self.device() {
             Device::Kwin(proxy) => proxy.version() >= 6,
             Device::Virtual { .. } => true,
         }
@@ -933,16 +954,17 @@ impl FakeInput {
     /// [`KEYSYMS_AT_ONCE`](Self::KEYSYMS_AT_ONCE) of them. Returns whether programs need a moment
     /// before that, to follow a change of the keymap.
     pub fn prepare_keysyms(&mut self, keysyms: &[u32]) -> Result<bool, Error> {
-        if let Device::Virtual { text, .. } = &mut self.device {
-            let text = match text {
-                Some(text) => text,
-                none => none.insert(TextKeys::new(self.desktop.virtual_keyboard()?)),
-            };
-            let changed = text.prepare(keysyms)?;
-            self.desktop.flush()?;
-            return Ok(changed);
-        }
-        Ok(false)
+        let desktop = self.desktop.clone();
+        let Device::Virtual { text, .. } = self.device() else {
+            return Ok(false);
+        };
+        let text = match text {
+            Some(text) => text,
+            none => none.insert(TextKeys::new(desktop.virtual_keyboard()?)),
+        };
+        let settle = text.prepare(keysyms)?;
+        desktop.flush()?;
+        Ok(settle)
     }
 
     /// How many keysyms one keymap has room for.
@@ -950,11 +972,11 @@ impl FakeInput {
 
     /// Presses or releases whatever types `keysym`, in the keyboard layout or not.
     pub fn keysym(&mut self, keysym: u32, pressed: bool) -> Result<(), Error> {
-        match &mut self.device {
+        match self.device() {
             Device::Kwin(proxy) => proxy.keyboard_keysym(keysym, u32::from(pressed)),
             Device::Virtual { text, .. } => {
                 if let Some(text) = text {
-                    text.keysym(keysym, pressed)?;
+                    text.keysym(keysym, pressed);
                 }
             }
         }
@@ -964,11 +986,10 @@ impl FakeInput {
 
 impl Drop for FakeInput {
     fn drop(&mut self) {
-        // The virtual devices go by themselves.
-        if let Device::Kwin(proxy) = &self.device {
-            if proxy.version() >= 5 {
-                proxy.destroy();
-            }
+        match self.device.take() {
+            Some(Device::Kwin(proxy)) if proxy.version() >= 5 => proxy.destroy(),
+            // The virtual ones unplug themselves, before the flush.
+            device => drop(device),
         }
         let _ = self.desktop.flush();
     }

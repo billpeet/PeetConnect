@@ -102,6 +102,8 @@ enum Frames {
         // Boxed: it is much bigger than the other.
         copy: Box<ScreenCopy>,
         pointer: PaintedPointer,
+        /// For a window.
+        lock: Option<LockWatch>,
     },
 }
 
@@ -159,6 +161,38 @@ impl PaintedPointer {
     }
 }
 
+/// Keeps windows from being seen while the screen is locked. Hyprland copies them all the same,
+/// and a lock screen is there for whoever does not know the password, viewers included.
+struct LockWatch {
+    locked: bool,
+    checked: Option<Instant>,
+}
+
+impl LockWatch {
+    const CHECK: Duration = Duration::from_millis(250);
+
+    fn new() -> Self {
+        Self {
+            // Until we know better.
+            locked: true,
+            checked: None,
+        }
+    }
+
+    /// Whether the screen is locked. When Hyprland does not answer, whatever it said last.
+    fn locked(&mut self, desktop: &Desktop) -> bool {
+        if self.checked.is_none_or(|at| at.elapsed() >= Self::CHECK) {
+            self.checked = Some(Instant::now());
+            match desktop.locked() {
+                Some(Ok(locked)) => self.locked = locked,
+                Some(Err(err)) => tracing::debug!(%err, "cannot tell whether the screen is locked"),
+                None => self.locked = false,
+            }
+        }
+        self.locked
+    }
+}
+
 /// Captures one monitor or window.
 pub struct Capturer {
     frames: Frames,
@@ -200,6 +234,9 @@ impl Capturer {
 
     fn start(target: Target<'_>, fps: u32, pointer: bool) -> Result<Self, CaptureError> {
         let desktop = Desktop::get()?;
+        if desktop.is_hyprland() {
+            desktop.ready()?;
+        }
         let refused = |err| match (err, target) {
             (peet_wayland::Error::NotFound(_), Target::Monitor(m)) => {
                 CaptureError::MonitorNotFound(m.id)
@@ -227,6 +264,7 @@ impl Capturer {
             Frames::Copy {
                 copy: Box::new(ScreenCopy::new(source, fps, pointer).map_err(refused)?),
                 pointer: PaintedPointer::new(pointer),
+                lock: matches!(target, Target::Window(_)).then(LockWatch::new),
             }
         } else {
             let cast = match target {
@@ -271,9 +309,27 @@ impl Capturer {
                 // Whatever comes after the compositor's end has closed is not ours to show.
                 (result, cast.closed())
             }
-            Frames::Copy { copy, pointer } => {
-                let cursor = pointer.update(&self.desktop, self.window);
-                let result = copy_next(copy, cursor, &mut self.frame, timeout);
+            Frames::Copy {
+                copy,
+                pointer,
+                lock,
+            } => {
+                let locked = lock.as_mut().is_some_and(|l| l.locked(&self.desktop));
+                let result = if !locked {
+                    let cursor = pointer.update(&self.desktop, self.window);
+                    copy_next(copy, cursor, &mut self.frame, timeout)
+                } else if self.frame.bgra.iter().any(|b| *b != 0) {
+                    // What viewers have seen last goes too.
+                    self.frame.bgra.fill(0);
+                    Ok(pipewire::Taken {
+                        frame: Some(Instant::now()),
+                        accumulated: 1,
+                        cursor: None,
+                    })
+                } else {
+                    std::thread::sleep(timeout);
+                    Err(CaptureError::Timeout)
+                };
                 (result, copy.stopped())
             }
         };
@@ -283,10 +339,7 @@ impl Capturer {
                 Err(CaptureError::Timeout | CaptureError::AccessLost)
             )
         {
-            if self
-                .window
-                .is_some_and(|id| self.desktop.window(id).is_none())
-            {
+            if self.window.is_some_and(|id| !self.desktop.is_open(id)) {
                 return Err(CaptureError::Closed);
             }
             if closed {

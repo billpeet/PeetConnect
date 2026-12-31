@@ -52,6 +52,12 @@ pub fn capture_window(
     if window.minimized {
         return Err("the window is minimised; focus it first".into());
     }
+    let locked = peet_capture::linux::peet_wayland::Desktop::get()
+        .ok()
+        .and_then(|d| d.locked());
+    if matches!(locked, Some(Ok(true) | Err(_))) {
+        return Err("the screen is locked; only displays can be captured".into());
+    }
     let target = peet_capture::linux::Target::Window(id);
     let (bgra, width, height) = still(target)?.ok_or("the window delivered no picture")?;
     encode(bgra, width, height, codec, max_width)

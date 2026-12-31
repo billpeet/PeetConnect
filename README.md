@@ -255,7 +255,7 @@ machine to exercise. The interactive host (`--console`, the default) is the test
 
 ### Linux
 
-The host, viewer and tray run on KDE Plasma 6 under Wayland, and on Hyprland 0.54 or later. The host
+The host, viewer and tray run on KDE Plasma 6 under Wayland, and on Hyprland 0.57 or later. The host
 uses what these compositors offer programs directly, because that lets it share the screen with
 nobody there to click a consent prompt; on another desktop it says so and stops. The viewer needs any
 Wayland compositor with `wp_viewporter`, though it has only been tried on these two. The command line
@@ -296,11 +296,14 @@ The settings are in `~/.config/PeetConnect/host.toml` and the log is
 
 On Hyprland:
 
-- The service starts with `graphical-session.target`, which Hyprland starts by itself from 0.57 and
-  through [uwsm](https://github.com/Vladimir-csp/uwsm) before. Without either, run
-  `systemctl --user start peetconnect-host` from your configuration when Hyprland starts.
-- If you turned on `ecosystem:enforce_permissions`, allow the host `screencopy` and `keyboard`,
-  or viewers see "permission denied" instead of the screen.
+- The service starts with `graphical-session.target`, which Hyprland starts by itself.
+- If you turned on `ecosystem:enforce_permissions`, allow the host `screencopy`, or viewers see
+  "permission denied" instead of the screen. Rules for `keyboard` go by the name of the device: if
+  yours deny unknown ones, allow `hl-virtual-keyboard.*`, or typing does nothing.
+- While the screen is locked, viewers see the lock screen but no single windows.
+- Text typed with `peet type` or by an agent goes through a keyboard whose layout has the characters
+  beyond ASCII that it needs, and Hyprland tells every program the layout in use. Do not type
+  a password with such characters that way.
 - Displays stay on during a session if hypridle runs them (its `ignore_dbus_inhibit` must be off).
 - Viewers see the pointer as part of the video, a little later than elsewhere, because Hyprland does
   not hand out its image.

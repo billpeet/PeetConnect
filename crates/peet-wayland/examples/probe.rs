@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(err) => println!("no window list: {err}"),
     }
     match desktop.fake_input() {
-        Ok(input) => println!("fake input, keysym {}", input.has_keysym()),
+        Ok(mut input) => println!("fake input, keysym {}", input.has_keysym()),
         Err(err) => println!("no fake input: {err}"),
     }
     Ok(())

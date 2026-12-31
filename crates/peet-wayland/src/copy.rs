@@ -51,6 +51,12 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// How soon a copy that failed is tried again.
 const RETRY: Duration = Duration::from_millis(16);
 
+/// How long after the last picture of a window a new one is asked for even if nothing seems to have
+/// changed. A window that changes between a picture and the request for the next one is not copied
+/// until something changes again; Hyprland makes up for that on displays, not for windows. It
+/// starts over for a session that has been quiet for half a second.
+const QUIET: Duration = Duration::from_millis(700);
+
 /// How long to wait after a picture to get `fps` of them a second from a display that shows
 /// `refresh`. They come in step with the display, so asking half a refresh early gets the one
 /// that is due. A display no faster than that gets no pause: the time is needed to not miss its
@@ -287,6 +293,11 @@ pub struct ScreenCopy {
     /// Between a picture and asking for the next one.
     pause: Duration,
     not_before: Instant,
+    /// When to look once more; see [`QUIET`].
+    look_again: Option<Instant>,
+    /// The copy under way is such a look.
+    looking: bool,
+    window: bool,
 }
 
 impl std::fmt::Debug for ScreenCopy {
@@ -372,6 +383,9 @@ impl ScreenCopy {
             state,
             shm,
             not_before: now,
+            look_again: None,
+            looking: false,
+            window: matches!(source, Source::Window(_)),
         };
         let deadline = now + PATIENCE;
         while !copy.state.screen.constrained {
@@ -413,7 +427,7 @@ impl ScreenCopy {
             if self.state.screen.stopped || now >= deadline {
                 return Ok(false);
             }
-            let mut until = deadline;
+            let mut until = self.look_again.map_or(deadline, |at| deadline.min(at));
             if self.state.screen.copy == Copy::Idle && self.not_before > now {
                 until = until.min(self.not_before);
             }
@@ -436,6 +450,8 @@ impl ScreenCopy {
                 }
                 screen.finish();
                 self.not_before = Instant::now() + self.pause;
+                let last = std::mem::take(&mut self.looking);
+                self.look_again = (self.window && !last).then(|| Instant::now() + QUIET);
                 true
             }
             Copy::Failed => {
@@ -450,6 +466,11 @@ impl ScreenCopy {
 
     fn request(&mut self) -> Result<(), Error> {
         let screen = &mut self.state.screen;
+        if self.look_again.is_some_and(|at| Instant::now() >= at) {
+            self.look_again = None;
+            self.looking = true;
+            screen.finish();
+        }
         if screen.copy == Copy::Idle && !screen.stopped && Instant::now() >= self.not_before {
             screen.request(&self.shm, &self.queue.handle())?;
         }

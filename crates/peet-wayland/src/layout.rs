@@ -47,11 +47,6 @@ pub fn place(outputs: &mut [Output]) {
     }
 }
 
-/// The scale of the output at a virtual desktop pixel.
-pub fn scale_at(outputs: &[Output], x: i32, y: i32) -> f64 {
-    nearest(outputs, |o| o.bounds, f64::from(x), f64::from(y)).map_or(1.0, Output::scale)
-}
-
 /// The logical rectangle around every output.
 pub fn extent(outputs: &[Output]) -> Rect {
     let edges = |start: fn(&Rect) -> i32, size: fn(&Rect) -> u32| {

@@ -1,7 +1,7 @@
 //! Hyprland's own socket, for what no Wayland protocol tells: where windows are, who has the
 //! focus, whether the screen is locked. It is what `hyprctl` talks to.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -12,8 +12,14 @@ use serde::Deserialize;
 
 use crate::desktop::Error;
 
-/// How long the compositor gets to answer. It does so between two frames.
-const PATIENCE: Duration = Duration::from_secs(2);
+/// How long the compositor gets to answer, all in all. It does so between two frames.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// Longer than any answer to what we ask.
+const MAX_ANSWER: u64 = 16 * 1024 * 1024;
+/// The first version whose capture can be used. 0.54 may still write into a picture it has
+/// declared finished, and up to 0.56 a rotated display comes out unrotated and capturing a window
+/// that changes displays can crash the compositor.
+const OLDEST: (u32, u32) = (0, 57);
 /// A stream asks for its window many times a second; the compositor need not answer every time.
 const FRESH: Duration = Duration::from_millis(50);
 
@@ -110,6 +116,22 @@ struct Locked {
     locked: bool,
 }
 
+#[derive(Deserialize)]
+struct Version {
+    #[serde(default)]
+    version: String,
+    /// `v0.57.2`, with more behind it for a build between two releases.
+    #[serde(default)]
+    tag: String,
+}
+
+/// The window that has the focus; nothing when none has.
+#[derive(Deserialize)]
+struct Active {
+    #[serde(rename = "stableId")]
+    stable_id: Option<String>,
+}
+
 impl Hyprland {
     /// Finds the socket of the instance whose Wayland display we are connected to.
     pub fn find() -> Result<Self, Error> {
@@ -122,7 +144,7 @@ impl Hyprland {
             .into_iter()
             .map(|dir| dir.join(".socket.sock"))
             // Instances that crashed leave their folders behind.
-            .find(|socket| UnixStream::connect(socket).is_ok())
+            .find(|socket| connect(socket, Instant::now() + PATIENCE).is_ok())
             .map(|socket| Self {
                 socket,
                 clients: Mutex::default(),
@@ -131,14 +153,30 @@ impl Hyprland {
     }
 
     fn request(&self, command: &str) -> Result<String, Error> {
+        let deadline = Instant::now() + PATIENCE;
         let answer = (|| -> std::io::Result<Vec<u8>> {
-            let mut stream = UnixStream::connect(&self.socket)?;
-            stream.set_read_timeout(Some(PATIENCE))?;
-            stream.set_write_timeout(Some(PATIENCE))?;
+            let left = || {
+                Some(deadline.saturating_duration_since(Instant::now()))
+                    .filter(|left| !left.is_zero())
+                    .ok_or(std::io::Error::from(ErrorKind::TimedOut))
+            };
+            let mut stream = connect(&self.socket, deadline)?;
+            stream.set_write_timeout(Some(left()?))?;
             stream.write_all(command.as_bytes())?;
             let mut answer = Vec::new();
-            stream.read_to_end(&mut answer)?;
-            Ok(answer)
+            let mut chunk = vec![0; 64 * 1024];
+            loop {
+                stream.set_read_timeout(Some(left()?))?;
+                match stream.read(&mut chunk) {
+                    Ok(0) => return Ok(answer),
+                    Ok(n) => answer.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+                if answer.len() as u64 > MAX_ANSWER {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
         })()
         .map_err(|e| Error::Refused(format!("Hyprland's socket: {e}")))?;
         Ok(String::from_utf8_lossy(&answer).into_owned())
@@ -149,16 +187,36 @@ impl Hyprland {
             .map_err(|e| Error::Refused(format!("Hyprland's answer about {what}: {e}")))
     }
 
+    /// Every window. What was known before when Hyprland does not answer: it is busy, and that
+    /// does not mean that its windows are gone.
     pub fn clients(&self) -> Result<Vec<Client>, Error> {
-        let mut known = self.clients.lock().expect("clients poisoned");
-        if let Some((at, clients)) = known.as_ref() {
+        let known = || self.clients.lock().expect("clients poisoned");
+        if let Some((at, clients)) = known().as_ref() {
             if at.elapsed() < FRESH {
                 return Ok(clients.clone());
             }
         }
-        let clients: Vec<Client> = self.ask("clients")?;
-        *known = Some((Instant::now(), clients.clone()));
-        Ok(clients)
+        // Not locked meanwhile, so that nobody waits for more than an answer of their own.
+        match self.ask::<Vec<Client>>("clients") {
+            Ok(clients) => {
+                *known() = Some((Instant::now(), clients.clone()));
+                Ok(clients)
+            }
+            Err(err) => {
+                let clients = known().as_ref().map(|(_, clients)| clients.clone());
+                tracing::debug!(%err, "no news of the windows");
+                clients.ok_or(err)
+            }
+        }
+    }
+
+    /// Fails for a version that is too old to be used.
+    pub fn check_version(&self) -> Result<(), Error> {
+        let version: Version = self.ask("version")?;
+        match too_old(&version) {
+            Some(version) => Err(Error::TooOld(version)),
+            None => Ok(()),
+        }
     }
 
     fn client(&self, id: u64) -> Result<Client, Error> {
@@ -184,68 +242,98 @@ impl Hyprland {
     }
 
     pub fn focus(&self, id: u64) -> Result<(), Error> {
-        let client = self.client(id)?;
-        if client.active() {
+        let window = selector(&self.client(id)?.address)?;
+        // Asked now: what was active a moment ago is not where typing would go.
+        let active = self.ask::<Active>("activewindow")?.stable_id;
+        if active.as_deref().and_then(window_id) == Some(id) {
             return Ok(());
         }
-        let window = selector(&client.address)?;
-        self.dispatch(
-            &format!("hl.dsp.focus({{ window = \"{window}\" }})"),
-            &format!("focuswindow {window}"),
-        )
+        self.dispatch(&format!("hl.dsp.focus({{ window = \"{window}\" }})"))
     }
 
     /// Resizes a window to a logical size. A tiled one takes what its neighbours can give.
     pub fn resize(&self, id: u64, width: u32, height: u32) -> Result<(), Error> {
         let window = selector(&self.client(id)?.address)?;
-        self.dispatch(
-            &format!(
-                "hl.dsp.window.resize({{ x = {width}, y = {height}, window = \"{window}\" }})"
-            ),
-            &format!("resizewindowpixel exact {width} {height},{window}"),
-        )
+        self.dispatch(&format!(
+            "hl.dsp.window.resize({{ x = {width}, y = {height}, window = \"{window}\" }})"
+        ))
     }
 
-    /// Runs a dispatcher. Which of the two languages Hyprland takes depends on its version and
-    /// on its configuration file; it refuses the other without doing anything.
-    fn dispatch(&self, lua: &str, classic: &str) -> Result<(), Error> {
-        let mut first = None;
-        for command in [lua, classic] {
-            let answer = self.request(&format!("dispatch {command}"))?;
-            if answer.trim() == "ok" {
-                *self.clients.lock().expect("clients poisoned") = None;
-                return Ok(());
-            }
-            first.get_or_insert(answer);
+    fn dispatch(&self, lua: &str) -> Result<(), Error> {
+        let answer = self.request(&format!("dispatch {lua}"))?;
+        if answer.trim() != "ok" {
+            return Err(Error::Refused(answer.trim().to_string()));
         }
-        let answer = first.unwrap_or_default();
-        Err(Error::Refused(answer.trim().to_string()))
+        *self.clients.lock().expect("clients poisoned") = None;
+        Ok(())
     }
 }
 
-/// Folders of running instances, likeliest first: the one that serves `display` (its lock file
-/// says so), then the one the environment names.
+/// Connects, but does not wait for ever for a compositor that takes no connections.
+fn connect(socket: &Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    use rustix::net::{
+        connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+    };
+    let stream = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    let address = SocketAddrUnix::new(socket)?;
+    loop {
+        match connect(&stream, &address) {
+            Ok(()) => break,
+            // Its queue is full.
+            Err(rustix::io::Errno::AGAIN) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let stream = UnixStream::from(stream);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// The version, if it is one before [`OLDEST`]. A build that does not tell is taken to be new.
+fn too_old(version: &Version) -> Option<String> {
+    let text = if version.version.is_empty() {
+        &version.tag
+    } else {
+        &version.version
+    };
+    let mut parts = text.trim_start_matches('v').split(['.', '-']);
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    let found = (number()?, number()?);
+    (found < OLDEST).then(|| text.clone())
+}
+
+/// Folders of running instances, likeliest first: those that serve `display`, as their lock file
+/// says, and one the environment names if it does not say.
 fn candidates(hypr: &Path, display: &str, signature: Option<&str>) -> Vec<PathBuf> {
+    // `WAYLAND_DISPLAY` may be a path.
+    let display = Path::new(display).file_name();
+    // The lock file has the process, then the name of its Wayland socket.
+    let served = |dir: &Path| {
+        let lock = std::fs::read_to_string(dir.join("hyprland.lock")).ok()?;
+        let socket = lock.lines().nth(1)?.trim().to_string();
+        (!socket.is_empty()).then_some(socket)
+    };
+    let named = signature.map(|s| hypr.join(s));
     let mut found: Vec<PathBuf> = std::fs::read_dir(hypr)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|dir| {
-            // The process, then the name of its Wayland socket.
-            std::fs::read_to_string(dir.join("hyprland.lock")).is_ok_and(|lock| {
-                lock.lines()
-                    .nth(1)
-                    .is_some_and(|socket| !socket.is_empty() && display.ends_with(socket.trim()))
-            })
+        .filter(|dir| match served(dir) {
+            Some(socket) => display == Some(socket.as_ref()),
+            None => Some(dir) == named.as_ref(),
         })
         .collect();
     // One left behind by a crash can name the same display.
-    let named = signature.map(|s| hypr.join(s));
     found.sort_by_key(|dir| Some(dir) != named.as_ref());
-    if let Some(named) = named.filter(|n| !found.contains(n)) {
-        found.push(named);
-    }
     found
 }
 
@@ -336,6 +424,47 @@ mod tests {
     }
 
     #[test]
+    fn only_versions_that_work_are_used() {
+        let old = |version: &str, tag: &str| {
+            too_old(&Version {
+                version: version.into(),
+                tag: tag.into(),
+            })
+        };
+        assert_eq!(old("0.57.2", "v0.57.2"), None);
+        assert_eq!(old("1.0.0", ""), None);
+        assert_eq!(old("0.56.2", "").as_deref(), Some("0.56.2"));
+        assert_eq!(
+            old("", "v0.54.0-12-gabc").as_deref(),
+            Some("v0.54.0-12-gabc")
+        );
+        assert_eq!(old("", "unknown"), None);
+    }
+
+    #[test]
+    fn a_compositor_that_does_not_answer_is_not_waited_for() {
+        let path = std::env::temp_dir().join(format!("peet-stuck-{}", std::process::id()));
+        // Never accepts, so its queue fills up.
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        rustix::net::listen(&listener, 1).unwrap();
+        let mut held = Vec::new();
+        let soon = || Instant::now() + Duration::from_millis(20);
+        while let Ok(stream) = connect(&path, soon()) {
+            held.push(stream);
+            assert!(held.len() < 10);
+        }
+        let hyprland = Hyprland {
+            socket: path.clone(),
+            clients: Mutex::default(),
+        };
+        let began = Instant::now();
+        assert!(hyprland.locked().is_err());
+        assert!(began.elapsed() < PATIENCE * 2);
+        held.clear();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn finds_the_instance_behind_the_display() {
         let hypr = std::env::temp_dir().join(format!("peet-hypr-{}", std::process::id()));
         for (name, lock) in [
@@ -353,7 +482,8 @@ mod tests {
                 .collect()
         };
         // A signature from another session does not mislead us.
-        assert_eq!(names("wayland-2", Some("a")), ["b", "a"]);
+        assert_eq!(names("wayland-2", Some("a")), ["b"]);
+        assert_eq!(names("d-1", Some("a")), [""; 0]);
         assert_eq!(names("/run/user/1/wayland-1", None), ["a"]);
         assert_eq!(names("wayland-9", Some("c")), ["c"]);
         std::fs::remove_dir_all(&hypr).unwrap();

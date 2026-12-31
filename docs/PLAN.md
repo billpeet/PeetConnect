@@ -1463,7 +1463,7 @@ desktops (Hyprland followed in M12).
 
 ### M12: Hyprland (2026-12-31)
 
-The same host, viewer and tray on Hyprland 0.54 and later. `peet-wayland` picks the backend by what
+The same host, viewer and tray on Hyprland 0.57 and later. `peet-wayland` picks the backend by what
 the compositor offers.
 
 **Decisions**
@@ -1471,8 +1471,11 @@ the compositor offers.
 - **Protocols other compositors have too, where there are any**: `ext_image_copy_capture_v1` for
   pictures, `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1` for input. Only the window list,
   focus, sizes and the lock state come from Hyprland's own socket. Sway or niri would need those
-  from somewhere, and no more. 0.54 is the first version with the capture protocol and with window
-  numbers that are the same in the protocol and on the socket.
+  from somewhere, and no more.
+- **0.57 is the oldest version, and the host checks.** The capture protocol came in 0.54, but that
+  version may still write into a picture it has declared finished; up to 0.56 a rotated display comes
+  out unrotated, and capturing a window that changes displays can crash the compositor. From 0.57
+  the socket takes commands as Lua.
 - **No PipeWire.** The compositor writes into our shared memory. A capture has a connection of its
   own (`peet-wayland/src/copy.rs`), so nothing else waits for it.
 - **Two virtual keyboards.** One has the computer's layout and sends keys, one has made-up keymaps
@@ -1491,7 +1494,11 @@ the compositor offers.
 - Programs hear of a virtual keyboard's keymap when it first sends something. For X11 ones that is
   too late, so an empty modifiers request goes first. Xwayland also ignored a keymap with only the
   keys for the text; a complete one with those keys replaced works.
-- From 0.57 the socket takes dispatchers as Lua only. The host tries that, then the older form.
+- Every program gets the keymap in use, focused or not. One made of the characters to type would
+  tell them all which ones a password has, so ASCII is always in it, and others are added.
+- A window that changes between a picture and the request for the next one is not copied until
+  something changes again. Displays are. So the host asks for a window once more after 0.7 s.
+- It copies single windows while the screen is locked. The host does not pass them on.
 - There are no minimised windows. Windows on another workspace can be captured; those behind another
   one of their group count as minimised.
 

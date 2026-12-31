@@ -11,7 +11,7 @@
 //! - `org_kde_plasma_window_management`: the window list, focus and state,
 //! - `org_kde_kwin_dpms_manager`: waking sleeping displays.
 //!
-//! On Hyprland (0.54 and later):
+//! On Hyprland (0.57 and later):
 //!
 //! - `ext_image_copy_capture_v1`: pictures of outputs and single windows ([`ScreenCopy`]),
 //! - `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1`: pointer, wheel, keys and text,

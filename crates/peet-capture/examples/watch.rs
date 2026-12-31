@@ -28,7 +28,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let target = window.map_or(Target::Monitor(&monitors[0]), Target::Window);
     let began = Instant::now();
-    let mut capture = Capturer::new(target, 60)?;
+    // `FPS=5` for fewer, and each of them told of.
+    let fps: Option<u32> = std::env::var("FPS").ok().map(|f| f.parse()).transpose()?;
+    let mut capture = Capturer::new(target, fps.unwrap_or(60))?;
     println!("started in {:?}", began.elapsed());
     let mut input = poke.then(|| desktop.fake_input()).transpose()?;
     let (mut pictures, mut moves, mut step, mut first) = (0, 0, 0, None);
@@ -49,6 +51,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pictures += 1;
                     first.get_or_insert_with(|| began.elapsed());
                     longest = longest.max(last.elapsed());
+                    if fps.is_some() {
+                        let f = capture.frame();
+                        let middle = f.stride * (f.height as usize / 2) + f.width as usize / 2 * 4;
+                        println!(
+                            "{:?} middle {:?}",
+                            began.elapsed(),
+                            &f.bgra[middle..middle + 3]
+                        );
+                    }
                     last = Instant::now();
                 }
                 if let Some(c) = meta.cursor {
