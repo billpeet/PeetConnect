@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 
-use super::{layout, tiles, Edges, SharedPlacement, SharedTiles, View};
+use super::{layout, tiles, Edges, SharedTiles, SharedVideoArea, View};
 
 /// An `HWND`, as a number so that threads can pass it around.
 pub type NativeWindow = isize;
@@ -69,7 +69,7 @@ pub struct Presenter {
     visual: IDCompositionVisual,
     swapchain: IDXGISwapChain2,
     waitable: HANDLE,
-    placement: SharedPlacement,
+    area: SharedVideoArea,
     tiles: SharedTiles,
     size: (u32, u32),
     offset: (i32, i32),
@@ -95,12 +95,12 @@ impl Presenter {
     /// Attaches to a GPUI window, with a graphics device of its own.
     pub fn open(
         window: NativeWindow,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         tiles: SharedTiles,
         vsync: bool,
     ) -> Result<Self> {
         let hwnd = HWND(window as *mut core::ffi::c_void);
-        Self::new(D3dDevice::for_adapter(0)?, hwnd, placement, tiles, vsync)
+        Self::new(D3dDevice::for_adapter(0)?, hwnd, area, tiles, vsync)
     }
 
     /// A decoder whose pictures this presenter takes.
@@ -117,11 +117,11 @@ impl Presenter {
     pub fn new(
         device: D3dDevice,
         hwnd: HWND,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         tiles: SharedTiles,
         vsync: bool,
     ) -> Result<Self> {
-        let initial = *placement.lock().expect("placement poisoned");
+        let initial = area.placement();
         let size = (
             initial.width.max(1).cast_unsigned(),
             initial.height.max(1).cast_unsigned(),
@@ -177,7 +177,7 @@ impl Presenter {
             visual,
             swapchain,
             waitable,
-            placement,
+            area,
             tiles,
             size,
             offset: (initial.x, initial.y),
@@ -189,7 +189,7 @@ impl Presenter {
     }
 
     fn sync_placement(&mut self) -> Result<bool> {
-        let p = *self.placement.lock().expect("placement poisoned");
+        let p = self.area.placement();
         if p.width <= 0 || p.height <= 0 {
             return Ok(false);
         }
@@ -244,19 +244,19 @@ impl Presenter {
 
     /// Converts one source's frame into its tile and presents the composite of every visible
     /// source's latest tile. Blocks until the swap chain has room, which with a latency of
-    /// one means roughly one vsync. Returns whether it did: there may be no video area yet.
+    /// one means roughly one vsync.
     pub fn present(
         &mut self,
         source: SourceId,
         frame: &DecodedFrame,
         visible: &[View],
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if !self.sync_placement()? {
-            return Ok(false);
+            return Ok(());
         }
         self.sync_layout(visible);
         let Some(&rect) = self.rects.get(&source) else {
-            return Ok(false);
+            return Ok(());
         };
         let in_size = (frame.width, frame.height);
         if self
@@ -342,6 +342,19 @@ impl Presenter {
             }
             hr.ok()?;
         }
-        Ok(true)
+        let (x, y) = self.offset;
+        self.area.fill(Edges {
+            left: x,
+            top: y,
+            right: x + self.size.0.cast_signed(),
+            bottom: y + self.size.1.cast_signed(),
+        });
+        Ok(())
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        self.area.empty();
     }
 }

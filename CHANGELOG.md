@@ -46,8 +46,9 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
   display, and displays that appear join the list. This needs the new version on the host.
 - The viewer keeps its frame rate and bitrate limits when you switch displays or open a window, and
   finds the display you were watching again after a reconnect, even if the host renumbered them.
-- On Windows, the viewer's window is black while it connects. It used to show the windows behind it
-  until the first picture arrived.
+- The viewer's window no longer shows the windows behind it: on Windows while connecting, and when
+  the window grew while the host's screen was still; on Linux while a cancelled reconnect ended.
+- If the viewer's decoder fails, the session ends and says why, even if the host's screen is still.
 
 ## 0.5.0 - 2026-11-29
 

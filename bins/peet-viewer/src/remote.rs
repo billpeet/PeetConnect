@@ -21,7 +21,7 @@ use peet_proto::{
 use smallvec::SmallVec;
 use tokio::sync::mpsc;
 
-use crate::present::{Decoder, NativeWindow, Presenter, SharedPlacement, SharedTiles, Tile, View};
+use crate::present::{Decoder, NativeWindow, Presenter, SharedTiles, SharedVideoArea, Tile, View};
 
 /// Everything the UI shows about the session.
 #[derive(Debug, Default, Clone)]
@@ -150,9 +150,6 @@ pub struct RemoteShared {
     pub control: Mutex<Option<Control>>,
     /// Where each visible monitor is drawn, published by the presenter.
     pub tiles: SharedTiles,
-    /// Set once a picture is on the video surface. Until then the UI covers the video area,
-    /// which would otherwise show whatever is behind the window.
-    pub has_picture: AtomicBool,
     /// Set by the UI to end the session for good (no reconnect).
     pub quit: AtomicBool,
     /// Bumped per connection so the decoder starts clean after a reconnect.
@@ -415,7 +412,7 @@ fn find_window(windows: &[WindowInfo], spec: &str) -> Option<WindowInfo> {
 pub struct Config {
     pub session: SessionConfig,
     pub window: Receiver<NativeWindow>,
-    pub placement: SharedPlacement,
+    pub area: SharedVideoArea,
     pub vsync: bool,
     pub shared: Arc<RemoteShared>,
 }
@@ -447,7 +444,7 @@ pub fn run(config: Config) -> Result<()> {
     let Config {
         session: session_config,
         window,
-        placement,
+        area,
         vsync,
         shared,
     } = config;
@@ -456,10 +453,11 @@ pub fn run(config: Config) -> Result<()> {
         .name("decode".into())
         .spawn(move || {
             let shared = shared_for_decode;
-            if let Err(err) = decode_loop(frame_rx, &window, placement, vsync, &shared) {
+            let result = decode_loop(frame_rx, &window, area, vsync, &shared);
+            if let Err(err) = &result {
                 tracing::error!(%err, "decode thread stopped");
-                shared.status.lock().expect("status poisoned").message = err.to_string();
             }
+            result
         })?;
     let result = runtime.block_on(async {
         let result = session_loop(session_config, &shared, frame_tx).await;
@@ -468,8 +466,9 @@ pub fn run(config: Config) -> Result<()> {
         result
     });
     drop(runtime);
-    let _ = decode_thread.join();
-    result
+    let decoded = decode_thread.join();
+    // Without its decoder the session just ends; say why.
+    result.and(decoded.unwrap_or_else(|_| Err(anyhow::anyhow!("the decoder crashed"))))
 }
 
 /// Why a session ended.
@@ -737,6 +736,9 @@ async fn session(
                 status.rtt_ms = rtt;
                 status.path = path;
             }
+            // The decoder died, and a still host sends no frame that would tell; reconnecting
+            // cannot help.
+            () = frames.closed() => break SessionEnd::Quit,
             _ = quit_tick.tick() => {
                 if shared.quit.load(Ordering::Relaxed) {
                     break SessionEnd::Quit;
@@ -849,14 +851,14 @@ struct Dec {
 fn decode_loop(
     mut frames: mpsc::Receiver<VideoFrame>,
     window: &Receiver<NativeWindow>,
-    placement: SharedPlacement,
+    area: SharedVideoArea,
     vsync: bool,
     shared: &RemoteShared,
 ) -> Result<()> {
     let window = window
         .recv()
         .context("UI never provided its window handle")?;
-    let mut presenter = Presenter::open(window, placement, shared.tiles.clone(), vsync)?;
+    let mut presenter = Presenter::open(window, area, shared.tiles.clone(), vsync)?;
 
     let long_ago = || {
         Instant::now()
@@ -962,9 +964,7 @@ fn decode_loop(
         };
         decode_time += t0.elapsed();
         for picture in &pictures {
-            if presenter.present(frame_source, picture, &visible)? {
-                shared.has_picture.store(true, Ordering::Relaxed);
-            }
+            presenter.present(frame_source, picture, &visible)?;
             frames_in_period += 1;
             longest_gap = longest_gap.max(last_picture.elapsed());
             last_picture = Instant::now();

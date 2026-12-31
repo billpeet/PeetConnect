@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-use crate::present::{Presenter, SharedPlacement};
+use crate::present::{Presenter, SharedVideoArea};
 use crate::UiFrame;
 use windows::Win32::Foundation::HWND;
 
@@ -32,7 +32,7 @@ pub enum Output {
     /// Present through DirectComposition once the UI tells us its window handle.
     D3d {
         window: Receiver<isize>,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         vsync: bool,
     },
 }
@@ -92,7 +92,7 @@ pub fn run(config: Config) -> Result<()> {
         Output::Gpui(tx) => Sink::Gpui(Readback::new(device.clone(), tx)),
         Output::D3d {
             window,
-            placement,
+            area,
             vsync,
         } => {
             let hwnd = window
@@ -100,7 +100,7 @@ pub fn run(config: Config) -> Result<()> {
                 .context("UI never provided its window handle")?;
             let hwnd = HWND(hwnd as *mut core::ffi::c_void);
             Sink::D3d(
-                Presenter::new(device.clone(), hwnd, placement, Arc::default(), vsync)?,
+                Presenter::new(device.clone(), hwnd, area, Arc::default(), vsync)?,
                 monitor.to_proto(),
             )
         }
@@ -184,8 +184,7 @@ impl Sink {
         match self {
             Sink::Gpui(readback) => readback.deliver(frame, captured_at),
             Sink::D3d(presenter, info) => {
-                presenter.present(info.id.into(), frame, &[crate::present::View::from(&*info)])?;
-                Ok(())
+                presenter.present(info.id.into(), frame, &[crate::present::View::from(&*info)])
             }
         }
     }

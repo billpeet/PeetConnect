@@ -27,7 +27,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use super::{layout, tiles, Edges, Placement, SharedPlacement, SharedTiles, View};
+use super::{layout, tiles, Edges, Placement, SharedTiles, SharedVideoArea, View};
 
 /// The GPUI window: its `wl_display` and `wl_surface` pointers, as numbers so that threads can
 /// pass them around. Valid until the window closes; whoever uses them holds a [`Pass`].
@@ -284,7 +284,7 @@ pub struct Presenter {
     program: glow::Program,
     planar: Option<glow::UniformLocation>,
     full_range: Option<glow::UniformLocation>,
-    placement: SharedPlacement,
+    area: SharedVideoArea,
     tiles: SharedTiles,
     /// What the surface was last laid out for.
     placed: Placement,
@@ -308,7 +308,7 @@ impl Presenter {
     /// tears, so there is no vsync to choose.
     pub fn open(
         window: NativeWindow,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         tiles: SharedTiles,
         _vsync: bool,
     ) -> Result<Self> {
@@ -337,7 +337,7 @@ impl Presenter {
             program,
             planar,
             full_range,
-            placement,
+            area,
             tiles,
             placed: Placement::default(),
             layout_for: Vec::new(),
@@ -370,7 +370,7 @@ impl Presenter {
     /// Follows the video area and the visible views. Returns whether anything moved; `None`
     /// while there is no video area.
     fn sync(&mut self, visible: &[View]) -> Option<bool> {
-        let p = *self.placement.lock().expect("placement poisoned");
+        let p = self.area.placement();
         if p.width <= 0 || p.height <= 0 {
             return None;
         }
@@ -405,20 +405,18 @@ impl Presenter {
         Ok(())
     }
 
-    /// Takes one source's new picture and draws every visible source's latest. Returns whether
-    /// it did: there may be no video area yet.
+    /// Takes one source's new picture and draws every visible source's latest.
     pub fn present(
         &mut self,
         source: SourceId,
         frame: &DecodedFrame,
         visible: &[View],
-    ) -> Result<bool> {
+    ) -> Result<()> {
         if self.sync(visible).is_none() || !self.rects.contains_key(&source) {
-            return Ok(false);
+            return Ok(());
         }
         self.upload(source, frame);
-        self.draw()?;
-        Ok(true)
+        self.draw()
     }
 
     fn upload(&mut self, source: SourceId, frame: &DecodedFrame) {
@@ -514,7 +512,9 @@ impl Presenter {
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
         }
-        self.surface.show()
+        self.surface.show()?;
+        self.area.fill(self.placed.edges());
+        Ok(())
     }
 
     fn drop_slot(&mut self, source: SourceId) {
@@ -529,6 +529,7 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        self.area.empty();
         for id in self.slots.keys().copied().collect::<Vec<_>>() {
             self.drop_slot(id);
         }
