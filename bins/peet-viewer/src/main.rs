@@ -196,12 +196,12 @@ mod app {
     use anyhow::Context as _;
     use anyhow::Result;
     use gpui::{
-        canvas, deferred, div, img, prelude::*, px, rgb, rgba, size, App, Application, Bounds,
-        ClickEvent, ClipboardItem, Context, CursorStyle, FocusHandle, FontWeight, ImageSource,
-        KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-        NavigationDirection, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent,
-        SharedString, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-        WindowDecorations, WindowOptions,
+        canvas, deferred, div, fill, img, point, prelude::*, px, rgb, rgba, size, App, Application,
+        Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, FocusHandle, FontWeight,
+        ImageSource, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+        MouseUpEvent, NavigationDirection, ObjectFit, Pixels, Point, RenderImage, ScrollDelta,
+        ScrollWheelEvent, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
+        WindowBounds, WindowDecorations, WindowOptions,
     };
     use peet_proto::{MonitorId, RejectReason};
     #[cfg(target_os = "linux")]
@@ -211,7 +211,7 @@ mod app {
     use crate::home::{self, Discovery, ViewerConfig};
     #[cfg(windows)]
     use crate::pipeline::{self, Output};
-    use crate::present::{Edges, NativeWindow, Placement, SharedPlacement};
+    use crate::present::{Edges, NativeWindow, Placement, SharedVideoArea};
     use crate::remote::{self, RemoteShared};
     use crate::updates::{self, Updates};
     use crate::{thumbs, ui, Cli, UiFrame};
@@ -300,7 +300,7 @@ mod app {
     pub fn run(cli: &Cli) -> Result<()> {
         let (ui_tx, ui_rx) = sync_channel::<UiFrame>(2);
         let (win_tx, win_rx) = channel::<NativeWindow>();
-        let placement: SharedPlacement = Arc::new(Mutex::new(Placement::default()));
+        let area = SharedVideoArea::default();
         let config = ViewerConfig::load();
 
         #[cfg(windows)]
@@ -325,7 +325,7 @@ mod app {
 
         #[cfg(windows)]
         if mode != Mode::Remote {
-            start_loopback(cli, &defaults, ui_tx, win_rx, placement.clone())?;
+            start_loopback(cli, &defaults, ui_tx, win_rx, area.clone())?;
         }
         #[cfg(not(windows))]
         drop((ui_tx, win_rx));
@@ -370,7 +370,7 @@ mod app {
                                 mode,
                                 ui_rx,
                                 win_tx,
-                                placement,
+                                area,
                                 config,
                                 defaults,
                                 initial_target,
@@ -392,7 +392,7 @@ mod app {
         defaults: &SessionDefaults,
         ui_tx: std::sync::mpsc::SyncSender<UiFrame>,
         win_rx: Receiver<NativeWindow>,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
     ) -> Result<()> {
         use peet_capture::windows::Backend;
 
@@ -410,7 +410,7 @@ mod app {
             PresentMode::Gpui => Output::Gpui(ui_tx),
             PresentMode::D3d => Output::D3d {
                 window: win_rx,
-                placement,
+                area,
                 vsync: !cli.no_vsync,
             },
         };
@@ -446,7 +446,7 @@ mod app {
         /// Loopback only: hands the window handle to the pipeline thread once.
         win_tx: Option<Sender<NativeWindow>>,
         native: Option<NativeWindow>,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         shared: Arc<RemoteShared>,
         config: ViewerConfig,
         defaults: SessionDefaults,
@@ -518,7 +518,7 @@ mod app {
             mode: Mode,
             rx: Receiver<UiFrame>,
             win_tx: Sender<NativeWindow>,
-            placement: SharedPlacement,
+            area: SharedVideoArea,
             mut config: ViewerConfig,
             defaults: SessionDefaults,
             initial_target: Option<String>,
@@ -543,7 +543,7 @@ mod app {
                 rx,
                 win_tx: Some(win_tx),
                 native: None,
-                placement,
+                area,
                 shared: Arc::new(RemoteShared::default()),
                 config,
                 defaults,
@@ -648,7 +648,7 @@ mod app {
                     thumbnail,
                 },
                 window: win_rx,
-                placement: self.placement.clone(),
+                area: self.area.clone(),
                 vsync: self.defaults.vsync,
                 shared: shared.clone(),
             };
@@ -1129,7 +1129,7 @@ mod app {
                 self.size_sync.fitted = None;
                 return;
             };
-            let p = *self.placement.lock().expect("placement poisoned");
+            let p = self.area.placement();
             if p.width <= 0 || p.height <= 0 {
                 return;
             }
@@ -1386,7 +1386,7 @@ mod app {
             let scale = tile_scale(tile);
             // Tiles are relative to the client area, but this element is positioned inside
             // the video area, which starts below the session bar.
-            let origin = self.placement.lock().map(|p| *p).unwrap_or_default();
+            let origin = self.area.placement();
             let left =
                 (hot_x - f64::from(cursor.hotspot.0) * scale - f64::from(origin.x)) / device_scale;
             let top =
@@ -3725,11 +3725,11 @@ mod app {
                     None => div().size_full().into_any_element(),
                 },
                 Mode::LoopbackD3d | Mode::Remote => {
-                    let placement = self.placement.clone();
+                    let area = self.area.clone();
                     let scale = window.scale_factor();
                     canvas(
                         |_, _, _| (),
-                        move |bounds, (), _, _| {
+                        move |bounds, (), window, _| {
                             let to_px = |v: gpui::Pixels| (f32::from(v) * scale).round() as i32;
                             let next = Placement {
                                 x: to_px(bounds.origin.x),
@@ -3738,8 +3738,18 @@ mod app {
                                 height: to_px(bounds.size.height),
                                 scale,
                             };
-                            if let Ok(mut p) = placement.lock() {
-                                *p = next;
+                            // Until the video is there, black. The window is transparent.
+                            for part in area.place(next) {
+                                let at = |x: i32, y: i32| {
+                                    point(px(x as f32 / scale), px(y as f32 / scale))
+                                };
+                                window.paint_quad(fill(
+                                    Bounds::from_corners(
+                                        at(part.left, part.top),
+                                        at(part.right, part.bottom),
+                                    ),
+                                    rgb(0x000000),
+                                ));
                             }
                         },
                     )
@@ -3748,8 +3758,9 @@ mod app {
                 }
             };
 
-            // In composition modes the video area must stay unpainted so the visual
-            // underneath shows through; only the status bar gets a background.
+            // In composition modes the video must stay unpainted so the visual underneath
+            // shows through; the status bar has its own background, and the canvas above paints
+            // what the video does not fill.
             let root = if self.mode.uses_composition() {
                 root
             } else {

@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 
-use super::{layout, tiles, Edges, SharedPlacement, SharedTiles, View};
+use super::{layout, tiles, Edges, Placement, SharedTiles, SharedVideoArea, View};
 
 /// An `HWND`, as a number so that threads can pass it around.
 pub type NativeWindow = isize;
@@ -64,15 +64,17 @@ struct Slot {
 /// Presents decoded frames into a DirectComposition visual on a GPUI window.
 pub struct Presenter {
     device: D3dDevice,
-    comp: IDCompositionDevice,
+    _comp: IDCompositionDevice,
     _target: IDCompositionTarget,
-    visual: IDCompositionVisual,
+    _visual: IDCompositionVisual,
     swapchain: IDXGISwapChain2,
     waitable: HANDLE,
-    placement: SharedPlacement,
+    area: SharedVideoArea,
     tiles: SharedTiles,
+    /// Of the swap chain (see [`Placement::surface`]).
     size: (u32, u32),
-    offset: (i32, i32),
+    /// What the current layout was computed for.
+    placed: Placement,
     slots: HashMap<SourceId, Slot>,
     /// Views (in order) the current layout was computed for.
     layout_for: Vec<View>,
@@ -84,7 +86,7 @@ impl std::fmt::Debug for Presenter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Presenter")
             .field("size", &self.size)
-            .field("offset", &self.offset)
+            .field("placed", &self.placed)
             .field("views", &self.layout_for)
             .field("vsync", &self.vsync)
             .finish_non_exhaustive()
@@ -95,12 +97,12 @@ impl Presenter {
     /// Attaches to a GPUI window, with a graphics device of its own.
     pub fn open(
         window: NativeWindow,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         tiles: SharedTiles,
         vsync: bool,
     ) -> Result<Self> {
         let hwnd = HWND(window as *mut core::ffi::c_void);
-        Self::new(D3dDevice::for_adapter(0)?, hwnd, placement, tiles, vsync)
+        Self::new(D3dDevice::for_adapter(0)?, hwnd, area, tiles, vsync)
     }
 
     /// A decoder whose pictures this presenter takes.
@@ -117,15 +119,13 @@ impl Presenter {
     pub fn new(
         device: D3dDevice,
         hwnd: HWND,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         tiles: SharedTiles,
         vsync: bool,
     ) -> Result<Self> {
-        let initial = *placement.lock().expect("placement poisoned");
-        let size = (
-            initial.width.max(1).cast_unsigned(),
-            initial.height.max(1).cast_unsigned(),
-        );
+        let initial = area.placement();
+        let (width, height) = initial.surface();
+        let size = (width.max(1).cast_unsigned(), height.max(1).cast_unsigned());
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
@@ -163,8 +163,6 @@ impl Presenter {
             swapchain.SetMaximumFrameLatency(1)?;
             let waitable = swapchain.GetFrameLatencyWaitableObject();
             visual.SetContent(&swapchain)?;
-            visual.SetOffsetX2(initial.x as f32)?;
-            visual.SetOffsetY2(initial.y as f32)?;
             target.SetRoot(&visual)?;
             comp.Commit()?;
             (comp, target, visual, swapchain, waitable)
@@ -172,15 +170,15 @@ impl Presenter {
         tracing::info!(?initial, "composition presenter attached");
         Ok(Self {
             device,
-            comp,
+            _comp: comp,
             _target: target,
-            visual,
+            _visual: visual,
             swapchain,
             waitable,
-            placement,
+            area,
             tiles,
             size,
-            offset: (initial.x, initial.y),
+            placed: initial,
             slots: HashMap::new(),
             layout_for: Vec::new(),
             rects: HashMap::new(),
@@ -189,14 +187,14 @@ impl Presenter {
     }
 
     fn sync_placement(&mut self) -> Result<bool> {
-        let p = *self.placement.lock().expect("placement poisoned");
+        let p = self.area.placement();
         if p.width <= 0 || p.height <= 0 {
             return Ok(false);
         }
-        let size = (p.width.cast_unsigned(), p.height.cast_unsigned());
+        let (width, height) = p.surface();
+        let size = (width.cast_unsigned(), height.cast_unsigned());
         if size != self.size {
             self.slots.clear();
-            self.layout_for.clear();
             // SAFETY: no back buffer references are held across this call.
             unsafe {
                 self.swapchain.ResizeBuffers(
@@ -210,14 +208,8 @@ impl Presenter {
             self.size = size;
             tracing::debug!(?size, "video surface resized");
         }
-        if (p.x, p.y) != self.offset {
-            // SAFETY: visual and device are live.
-            unsafe {
-                self.visual.SetOffsetX2(p.x as f32)?;
-                self.visual.SetOffsetY2(p.y as f32)?;
-                self.comp.Commit()?;
-            }
-            self.offset = (p.x, p.y);
+        if p != self.placed {
+            self.placed = p;
             self.layout_for.clear();
         }
         Ok(true)
@@ -229,7 +221,7 @@ impl Presenter {
             return;
         }
         self.layout_for = visible.to_vec();
-        self.rects = layout(visible, self.size);
+        self.rects = layout(visible, self.placed.edges());
         self.slots.retain(|id, _| self.rects.contains_key(id));
         for (id, slot) in &mut self.slots {
             let rect = self.rects[id];
@@ -239,7 +231,7 @@ impl Presenter {
                 slot.latest = None;
             }
         }
-        *self.tiles.lock().expect("tiles poisoned") = tiles(visible, &self.rects, self.offset);
+        *self.tiles.lock().expect("tiles poisoned") = tiles(visible, &self.rects);
     }
 
     /// Converts one source's frame into its tile and presents the composite of every visible
@@ -342,6 +334,14 @@ impl Presenter {
             }
             hr.ok()?;
         }
+        self.area
+            .fill((self.size.0.cast_signed(), self.size.1.cast_signed()));
         Ok(())
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        self.area.empty();
     }
 }

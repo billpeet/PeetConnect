@@ -27,7 +27,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use super::{layout, tiles, Edges, Placement, SharedPlacement, SharedTiles, View};
+use super::{layout, tiles, Edges, Placement, SharedTiles, SharedVideoArea, View};
 
 /// The GPUI window: its `wl_display` and `wl_surface` pointers, as numbers so that threads can
 /// pass them around. Valid until the window closes; whoever uses them holds a [`Pass`].
@@ -209,14 +209,14 @@ impl Canvas {
         })
     }
 
-    /// Moves and sizes the surface. The position applies with the parent's next frame.
+    /// Sizes the surface. It stays at the window's corner (see [`Placement::surface`]).
     fn place(&self, p: Placement) {
         let scale = f64::from(if p.scale > 0.0 { p.scale } else { 1.0 });
         let logical = |v: i32| (f64::from(v) / scale).round() as i32;
-        self.window.resize(p.width, p.height, 0, 0);
-        self.subsurface.set_position(logical(p.x), logical(p.y));
+        let (width, height) = p.surface();
+        self.window.resize(width, height, 0, 0);
         self.viewport
-            .set_destination(logical(p.width).max(1), logical(p.height).max(1));
+            .set_destination(logical(width).max(1), logical(height).max(1));
     }
 
     fn show(&mut self) -> Result<()> {
@@ -284,7 +284,7 @@ pub struct Presenter {
     program: glow::Program,
     planar: Option<glow::UniformLocation>,
     full_range: Option<glow::UniformLocation>,
-    placement: SharedPlacement,
+    area: SharedVideoArea,
     tiles: SharedTiles,
     /// What the surface was last laid out for.
     placed: Placement,
@@ -308,7 +308,7 @@ impl Presenter {
     /// tears, so there is no vsync to choose.
     pub fn open(
         window: NativeWindow,
-        placement: SharedPlacement,
+        area: SharedVideoArea,
         tiles: SharedTiles,
         _vsync: bool,
     ) -> Result<Self> {
@@ -337,7 +337,7 @@ impl Presenter {
             program,
             planar,
             full_range,
-            placement,
+            area,
             tiles,
             placed: Placement::default(),
             layout_for: Vec::new(),
@@ -370,7 +370,7 @@ impl Presenter {
     /// Follows the video area and the visible views. Returns whether anything moved; `None`
     /// while there is no video area.
     fn sync(&mut self, visible: &[View]) -> Option<bool> {
-        let p = *self.placement.lock().expect("placement poisoned");
+        let p = self.area.placement();
         if p.width <= 0 || p.height <= 0 {
             return None;
         }
@@ -382,7 +382,7 @@ impl Presenter {
             self.placed = p;
         }
         self.layout_for = visible.to_vec();
-        self.rects = layout(visible, (p.width.cast_unsigned(), p.height.cast_unsigned()));
+        self.rects = layout(visible, p.edges());
         let gone: Vec<SourceId> = self
             .slots
             .keys()
@@ -392,7 +392,7 @@ impl Presenter {
         for id in gone {
             self.drop_slot(id);
         }
-        *self.tiles.lock().expect("tiles poisoned") = tiles(visible, &self.rects, (p.x, p.y));
+        *self.tiles.lock().expect("tiles poisoned") = tiles(visible, &self.rects);
         Some(true)
     }
 
@@ -486,9 +486,10 @@ impl Presenter {
 
     fn draw(&mut self) -> Result<()> {
         let gl = &self.surface.gl;
+        let (width, height) = self.placed.surface();
         // SAFETY: the context is current on this thread and every object is live.
         unsafe {
-            gl.viewport(0, 0, self.placed.width, self.placed.height);
+            gl.viewport(0, 0, width, height);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             for (id, slot) in &self.slots {
@@ -505,14 +506,16 @@ impl Presenter {
                 // GL counts rows from the bottom.
                 gl.viewport(
                     r.left,
-                    self.placed.height - r.bottom,
+                    height - r.bottom,
                     r.right - r.left,
                     r.bottom - r.top,
                 );
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
         }
-        self.surface.show()
+        self.surface.show()?;
+        self.area.fill((width, height));
+        Ok(())
     }
 
     fn drop_slot(&mut self, source: SourceId) {
@@ -527,6 +530,7 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        self.area.empty();
         for id in self.slots.keys().copied().collect::<Vec<_>>() {
             self.drop_slot(id);
         }
