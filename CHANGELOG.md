@@ -52,6 +52,8 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 - The viewer's window no longer shows the windows behind it: on Windows while connecting, and when
   the window grew while the host's screen was still; on Linux while a cancelled reconnect ended.
 - If the viewer's decoder fails, the session ends and says why, even if the host's screen is still.
+- On Windows, the viewer no longer shows a line of padding, often green, at the bottom of the video
+  when the picture's height is not a multiple of 16, as with 1080p. It also squashed the picture.
 
 ## 0.5.0 - 2026-11-29
 

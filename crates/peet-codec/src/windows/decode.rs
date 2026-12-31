@@ -35,6 +35,7 @@ use crate::CodecError;
 pub struct DecodedFrame {
     pub texture: ID3D11Texture2D,
     pub subresource: u32,
+    /// Size of the picture. The texture may be larger: see [`picture_size`].
     pub width: u32,
     pub height: u32,
     pub pts_us: u64,
@@ -58,6 +59,8 @@ pub struct MfH264Decoder {
     _manager: IMFDXGIDeviceManager,
     input_id: u32,
     output_id: u32,
+    /// What the caller said the stream's size is.
+    nominal: (u32, u32),
     width: u32,
     height: u32,
     provides_samples: bool,
@@ -77,8 +80,8 @@ impl std::fmt::Debug for MfH264Decoder {
 }
 
 impl MfH264Decoder {
-    /// Creates a decoder for streams of the given nominal size. The real size is taken from
-    /// the stream and reported on each [`DecodedFrame`].
+    /// Creates a decoder for streams of the given size. If the stream turns out to have another,
+    /// that is reported on each [`DecodedFrame`].
     pub fn new(width: u32, height: u32, device: &ID3D11Device) -> Result<Self, CodecError> {
         init_mf()?;
         let activate = first_decoder()?;
@@ -145,6 +148,7 @@ impl MfH264Decoder {
             _manager: manager,
             input_id,
             output_id,
+            nominal: (width, height),
             width,
             height,
             provides_samples: false,
@@ -164,7 +168,7 @@ impl MfH264Decoder {
         Ok(decoder)
     }
 
-    /// Current coded size, updated on stream changes.
+    /// Current picture size, updated on stream changes.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -187,8 +191,8 @@ impl MfH264Decoder {
                 .ok_or_else(|| CodecError::Unavailable("decoder offers no NV12 output".into()))?;
             self.transform.SetOutputType(self.output_id, &out_type, 0)?;
             if let Ok(size) = out_type.GetUINT64(&MF_MT_FRAME_SIZE) {
-                self.width = (size >> 32) as u32;
-                self.height = (size & 0xffff_ffff) as u32;
+                let coded = ((size >> 32) as u32, (size & 0xffff_ffff) as u32);
+                (self.width, self.height) = picture_size(coded, self.nominal);
             }
             let info = self.transform.GetOutputStreamInfo(self.output_id)?;
             self.provides_samples =
@@ -323,6 +327,21 @@ impl Drop for MfH264Decoder {
     }
 }
 
+/// H.264 codes whole blocks of 16 by 16, and the decoder reports the size with the padding that
+/// fills the last ones: 1088 rows for 1080p. The padding is not part of the picture, and often
+/// green.
+fn picture_size(coded: (u32, u32), nominal: (u32, u32)) -> (u32, u32) {
+    let padded = |n: u32| n.next_multiple_of(16);
+    if coded == (padded(nominal.0), padded(nominal.1))
+        || coded == (nominal.0, padded(nominal.1))
+        || coded == (padded(nominal.0), nominal.1)
+    {
+        nominal
+    } else {
+        coded
+    }
+}
+
 fn first_decoder() -> Result<IMFActivate, CodecError> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -351,5 +370,26 @@ fn first_decoder() -> Result<IMFActivate, CodecError> {
             CoTaskMemFree(Some(activates.cast()));
         }
         first.ok_or_else(|| CodecError::Unavailable("no H.264 decoder MFT".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::picture_size;
+
+    #[test]
+    fn padding_is_not_part_of_the_picture() {
+        assert_eq!(picture_size((1920, 1088), (1920, 1080)), (1920, 1080));
+        assert_eq!(picture_size((1280, 736), (1280, 730)), (1280, 730));
+        assert_eq!(picture_size((1296, 736), (1282, 730)), (1282, 730));
+        // Decoders that leave the padding out themselves, in one direction or both.
+        assert_eq!(picture_size((1282, 736), (1282, 730)), (1282, 730));
+        assert_eq!(picture_size((1282, 730), (1282, 730)), (1282, 730));
+    }
+
+    #[test]
+    fn a_stream_of_another_size_keeps_its_own() {
+        assert_eq!(picture_size((1280, 720), (1920, 1080)), (1280, 720));
+        assert_eq!(picture_size((1920, 1200), (1920, 1080)), (1920, 1200));
     }
 }
