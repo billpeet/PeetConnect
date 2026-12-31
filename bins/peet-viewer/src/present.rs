@@ -43,6 +43,13 @@ impl Placement {
             bottom: self.y + self.height,
         }
     }
+
+    /// Size of the video surface. It starts at the window's corner, under the session bar, so
+    /// that it never moves: no system moves it in the same instant as it changes the picture,
+    /// and the gap between the two would show the windows behind.
+    fn surface(&self) -> (i32, i32) {
+        (self.x + self.width, self.y + self.height)
+    }
 }
 
 /// The part of a window the video goes in, shared by the UI and the presenter. The window is
@@ -73,9 +80,13 @@ impl VideoArea {
         uncovered(placement.edges(), filled)
     }
 
-    /// Called by the presenter once the video surface has something on it, with where it is.
-    fn fill(&self, filled: Edges) {
-        *self.filled.lock().expect("filled poisoned") = Some(filled);
+    /// Called by the presenter once the video surface has something on it, with its size.
+    fn fill(&self, (right, bottom): (i32, i32)) {
+        *self.filled.lock().expect("filled poisoned") = Some(Edges {
+            right,
+            bottom,
+            ..Edges::default()
+        });
     }
 
     /// Called by the presenter before the video surface goes away. Gives the UI time to paint
@@ -164,17 +175,6 @@ pub struct Edges {
     pub bottom: i32,
 }
 
-impl Edges {
-    fn offset(self, x: i32, y: i32) -> Self {
-        Self {
-            left: self.left + x,
-            top: self.top + y,
-            right: self.right + x,
-            bottom: self.bottom + y,
-        }
-    }
-}
-
 /// Where one source is drawn: `rect` in physical pixels relative to the window's client
 /// area, `bounds` the source's rectangle in the host's virtual desktop. Published by the
 /// presenter so the UI can map pointer positions and place the cursor.
@@ -187,14 +187,14 @@ pub struct Tile {
 
 pub type SharedTiles = Arc<Mutex<Vec<Tile>>>;
 
-/// The tiles of `visible`, placed at `rects` within a surface whose corner is at `offset`.
-fn tiles(visible: &[View], rects: &HashMap<SourceId, Edges>, offset: (i32, i32)) -> Vec<Tile> {
+/// The tiles of `visible`, placed at `rects`.
+fn tiles(visible: &[View], rects: &HashMap<SourceId, Edges>) -> Vec<Tile> {
     visible
         .iter()
         .filter_map(|v| {
             Some(Tile {
                 source: v.source,
-                rect: rects.get(&v.source)?.offset(offset.0, offset.1),
+                rect: *rects.get(&v.source)?,
                 bounds: v.bounds,
             })
         })
@@ -202,8 +202,8 @@ fn tiles(visible: &[View], rects: &HashMap<SourceId, Edges>, offset: (i32, i32))
 }
 
 /// Lays the visible views out as they sit in the host's virtual desktop, scaled uniformly
-/// to fit `out` and centred. With one view this is a plain letterbox.
-fn layout(visible: &[View], out: (u32, u32)) -> HashMap<SourceId, Edges> {
+/// to fit `area` and centred. With one view this is a plain letterbox.
+fn layout(visible: &[View], area: Edges) -> HashMap<SourceId, Edges> {
     let mut rects = HashMap::new();
     if visible.is_empty() {
         return rects;
@@ -222,10 +222,11 @@ fn layout(visible: &[View], out: (u32, u32)) -> HashMap<SourceId, Edges> {
         .unwrap_or(1);
     let bw = (max_x - i64::from(min_x)).max(1) as f64;
     let bh = (max_y - i64::from(min_y)).max(1) as f64;
-    let (dw, dh) = (f64::from(out.0), f64::from(out.1));
+    let dw = f64::from(area.right - area.left);
+    let dh = f64::from(area.bottom - area.top);
     let scale = (dw / bw).min(dh / bh);
-    let off_x = ((dw - bw * scale) / 2.0).round();
-    let off_y = ((dh - bh * scale) / 2.0).round();
+    let off_x = f64::from(area.left) + ((dw - bw * scale) / 2.0).round();
+    let off_y = f64::from(area.top) + ((dh - bh * scale) / 2.0).round();
     for m in visible {
         let left = off_x + f64::from(m.bounds.x - min_x) * scale;
         let top = off_y + f64::from(m.bounds.y - min_y) * scale;
@@ -264,12 +265,12 @@ mod tests {
     #[test]
     fn one_view_is_letterboxed() {
         let views = [view(0, 1920, 0, 1920, 1080)];
-        let rects = layout(&views, (1000, 1000));
-        let edges = rects[&views[0].source];
-        assert_eq!((edges.left, edges.right), (0, 1000));
-        assert_eq!((edges.top, edges.bottom), (219, 782));
-        let tiles = tiles(&views, &rects, (10, 40));
-        assert_eq!((tiles[0].rect.left, tiles[0].rect.top), (10, 259));
+        let rects = layout(&views, edges(0, 0, 1000, 1000));
+        assert_eq!(rects[&views[0].source], edges(0, 219, 1000, 782));
+        // Below the session bar.
+        let rects = layout(&views, edges(10, 40, 1010, 1040));
+        let tiles = tiles(&views, &rects);
+        assert_eq!(tiles[0].rect, edges(10, 259, 1010, 822));
     }
 
     fn edges(left: i32, top: i32, right: i32, bottom: i32) -> Edges {
@@ -336,8 +337,16 @@ mod tests {
         };
         assert_eq!(area.place(placement), [placement.edges()]);
         assert_eq!(area.placement(), placement);
-        area.fill(placement.edges());
+        area.fill(placement.surface());
         assert_eq!(area.place(placement), []);
+        // The bar above it goes, and comes back: the surface is already there.
+        let without_bar = Placement {
+            y: 0,
+            height: 90,
+            ..placement
+        };
+        assert_eq!(without_bar.surface(), placement.surface());
+        assert_eq!(area.place(without_bar), []);
         area.empty();
         assert_eq!(area.place(placement), [placement.edges()]);
     }
@@ -345,7 +354,7 @@ mod tests {
     #[test]
     fn monitors_sit_as_on_the_host() {
         let views = [view(0, 0, 0, 1920, 1080), view(1, -1280, 56, 1280, 1024)];
-        let rects = layout(&views, (3200, 1080));
+        let rects = layout(&views, edges(0, 0, 3200, 1080));
         let (a, b) = (rects[&views[0].source], rects[&views[1].source]);
         assert_eq!((a.left, a.top, a.right, a.bottom), (1280, 0, 3200, 1080));
         assert_eq!((b.left, b.top, b.right, b.bottom), (0, 56, 1280, 1080));

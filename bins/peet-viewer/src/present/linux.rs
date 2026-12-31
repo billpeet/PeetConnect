@@ -209,14 +209,14 @@ impl Canvas {
         })
     }
 
-    /// Moves and sizes the surface. The position applies with the parent's next frame.
+    /// Sizes the surface. It stays at the window's corner (see [`Placement::surface`]).
     fn place(&self, p: Placement) {
         let scale = f64::from(if p.scale > 0.0 { p.scale } else { 1.0 });
         let logical = |v: i32| (f64::from(v) / scale).round() as i32;
-        self.window.resize(p.width, p.height, 0, 0);
-        self.subsurface.set_position(logical(p.x), logical(p.y));
+        let (width, height) = p.surface();
+        self.window.resize(width, height, 0, 0);
         self.viewport
-            .set_destination(logical(p.width).max(1), logical(p.height).max(1));
+            .set_destination(logical(width).max(1), logical(height).max(1));
     }
 
     fn show(&mut self) -> Result<()> {
@@ -382,7 +382,7 @@ impl Presenter {
             self.placed = p;
         }
         self.layout_for = visible.to_vec();
-        self.rects = layout(visible, (p.width.cast_unsigned(), p.height.cast_unsigned()));
+        self.rects = layout(visible, p.edges());
         let gone: Vec<SourceId> = self
             .slots
             .keys()
@@ -392,7 +392,7 @@ impl Presenter {
         for id in gone {
             self.drop_slot(id);
         }
-        *self.tiles.lock().expect("tiles poisoned") = tiles(visible, &self.rects, (p.x, p.y));
+        *self.tiles.lock().expect("tiles poisoned") = tiles(visible, &self.rects);
         Some(true)
     }
 
@@ -486,9 +486,10 @@ impl Presenter {
 
     fn draw(&mut self) -> Result<()> {
         let gl = &self.surface.gl;
+        let (width, height) = self.placed.surface();
         // SAFETY: the context is current on this thread and every object is live.
         unsafe {
-            gl.viewport(0, 0, self.placed.width, self.placed.height);
+            gl.viewport(0, 0, width, height);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             for (id, slot) in &self.slots {
@@ -505,7 +506,7 @@ impl Presenter {
                 // GL counts rows from the bottom.
                 gl.viewport(
                     r.left,
-                    self.placed.height - r.bottom,
+                    height - r.bottom,
                     r.right - r.left,
                     r.bottom - r.top,
                 );
@@ -513,7 +514,7 @@ impl Presenter {
             }
         }
         self.surface.show()?;
-        self.area.fill(self.placed.edges());
+        self.area.fill((width, height));
         Ok(())
     }
 
