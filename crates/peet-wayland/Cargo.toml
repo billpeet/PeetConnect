@@ -1,6 +1,6 @@
 [package]
 name = "peet-wayland"
-description = "The host's connection to the Wayland compositor (KWin): outputs, windows, screencast streams, input, clipboard"
+description = "The host's connection to the Wayland compositor (KWin or Hyprland): outputs, windows, screencast streams, input, clipboard"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,12 +13,17 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tracing.workspace = true
-rustix = { version = "1", features = ["event", "pipe"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "pipe"] }
+serde.workspace = true
+serde_json.workspace = true
 wayland-backend = "0.3"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-scanner = "0.31"
+xkbcommon = "0.8"
 
 [lints]
 workspace = true

@@ -18,7 +18,7 @@ pub fn wake(_follow_desktop: bool) {
 }
 
 /// Keeps the displays on, the session unlocked and the machine awake until dropped. Shows up in
-/// Plasma's battery widget as blocking sleep.
+/// Plasma's battery widget as blocking sleep. On Hyprland it is hypridle that listens.
 #[derive(Debug)]
 pub struct KeepAwake {
     /// Dropping it ends the thread that holds the inhibition.
@@ -36,6 +36,13 @@ impl KeepAwake {
             .spawn(move || match inhibit() {
                 Ok(_connection) => {
                     let _ = released.recv();
+                }
+                // Hyprland has no such service until an idle daemon brings one, and without one
+                // nothing turns displays off.
+                Err(zbus::Error::MethodError(name, ..))
+                    if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
+                {
+                    tracing::debug!("nothing here turns displays off");
                 }
                 Err(err) => tracing::warn!(%err, "cannot hold off sleep; displays may turn off"),
             })

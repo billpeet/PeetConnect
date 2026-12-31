@@ -2,7 +2,8 @@
 //!
 //! The platform-neutral types live here. The Windows backend ([`windows`]) uses DXGI Desktop
 //! Duplication and keeps frames on the GPU so the encoder can consume them without a copy. The
-//! Linux backend ([`linux`]) takes PipeWire streams from the KWin compositor. An Android backend
+//! Linux backend ([`linux`]) takes PipeWire streams from the KWin compositor, or copies the
+//! screen on Hyprland. An Android backend
 //! can plug in behind the same types later.
 
 use std::time::Instant;
@@ -56,8 +57,8 @@ impl MonitorDesc {
 /// A top-level window that can be captured on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowDesc {
-    /// Backend-specific handle; on Windows the `HWND` value, on Linux part of KWin's UUID for
-    /// the window. Valid until the window closes.
+    /// Backend-specific handle; on Windows the `HWND` value, on Linux part of KWin's UUID or
+    /// Hyprland's number for the window. Valid until the window closes.
     pub id: u64,
     pub title: String,
     /// Executable file name of the owning process, e.g. `T3 Code.exe`. Empty if unknown.

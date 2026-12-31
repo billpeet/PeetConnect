@@ -47,6 +47,31 @@ pub fn place(outputs: &mut [Output]) {
     }
 }
 
+/// The logical rectangle around every output.
+pub fn extent(outputs: &[Output]) -> Rect {
+    let edges = |start: fn(&Rect) -> i32, size: fn(&Rect) -> u32| {
+        let rects = || outputs.iter().map(|o| &o.logical);
+        let low = rects().map(start).min().unwrap_or(0);
+        let high = rects().map(|r| start(r).saturating_add_unsigned(size(r)));
+        (
+            low,
+            high.max()
+                .unwrap_or(0)
+                .saturating_sub(low)
+                .max(0)
+                .cast_unsigned(),
+        )
+    };
+    let (x, width) = edges(|r| r.x, |r| r.width);
+    let (y, height) = edges(|r| r.y, |r| r.height);
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
 /// Distance from a point to a rectangle, zero inside.
 fn distance(r: Rect, x: f64, y: f64) -> f64 {
     let (left, top) = (f64::from(r.x), f64::from(r.y));
@@ -139,6 +164,17 @@ mod tests {
         assert_eq!(to_logical(&o, 1920, 10), Some((1920.5, 10.5)));
         // Off every output: clamped to the nearest one's edge.
         assert_eq!(to_logical(&o, 9000, -5), Some((3839.5, 0.5)));
+    }
+
+    #[test]
+    fn the_extent_covers_every_output() {
+        let o = [
+            output("a", (0, 0, 1920, 1080), (1920, 1080)),
+            output("b", (-1440, 200, 1440, 900), (1920, 1200)),
+        ];
+        let r = extent(&o);
+        assert_eq!((r.x, r.y, r.width, r.height), (-1440, 0, 3360, 1100));
+        assert_eq!(extent(&[]).width, 0);
     }
 
     #[test]

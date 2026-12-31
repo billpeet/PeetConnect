@@ -501,7 +501,9 @@ async fn control_loop(
                                 Source::Monitor(desc.clone())
                             }
                             SourceId::Window(window) => {
-                                if describe_window(window.0).is_none() {
+                                // May have to wait for the compositor.
+                                let known = tokio::task::spawn_blocking(move || describe_window(window.0).is_some());
+                                if !known.await.unwrap_or(false) {
                                     tracing::warn!(session = session_id.0, %source, "unknown window requested");
                                     send.send(&ControlMessage::WindowChanged { window, change: WindowChange::Closed }).await?;
                                     continue;

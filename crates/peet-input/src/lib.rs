@@ -4,7 +4,8 @@
 //! (the user's `winsta0\default` desktop, or a secure desktop handed over by the service in
 //! milestone 4); `SendInput` silently targets the desktop the calling thread is attached to.
 //!
-//! On Linux it drives KWin's fake input protocol, in the session the process runs in.
+//! On Linux it drives KWin's fake input protocol, or Hyprland's virtual pointer and keyboard, in
+//! the session the process runs in.
 
 pub mod keys;
 
@@ -34,6 +35,9 @@ pub enum InputError {
 mod linux;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(target_os = "linux")]
+pub use linux::wait_until_released;
 
 /// Injects synthetic input into the current desktop session.
 #[derive(Debug, Default)]

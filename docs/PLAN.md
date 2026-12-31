@@ -49,7 +49,7 @@ crates/
   peet-transport  QUIC session over quinn. Stream roles: control, video[n], input, clipboard,
                   file, audio(reserved).
   peet-capture    trait Capturer { monitors(), next_frame() -> Frame{texture|cpu, dirty, cursor} }
-                  windows: DXGI Desktop Duplication; GDI fallback. linux: KWin screencasts via PipeWire.
+                  windows: DXGI Desktop Duplication; GDI fallback. linux: KWin screencasts via PipeWire, image copy on Hyprland.
   peet-codec      trait Encoder / Decoder. windows: Media Foundation H.264 HW. openh264 fallback.
                   PNG/zstd lossless for stills.
   peet-input      trait InputInjector. windows: SendInput, layout/modifier handling, DPI mapping.
@@ -1446,7 +1446,7 @@ instead. Tested on Linux with a resize, an unplugged display and its return. On 
 unit tests cover it, because the one test PC was in use.
 
 **Later.** Audio, multi-viewer, HEVC/AV1, Android viewer, DMA-BUF capture on Linux, other Wayland
-desktops through the portal.
+desktops (Hyprland followed in M12).
 
 ### M11: Channels, going back, and updates on Linux (2026-12-29)
 
@@ -1460,6 +1460,53 @@ desktops through the portal.
 - **Folders are swapped on Linux**, not a link to the current version changed, because the paths of
   the programs have to stay the same for KWin's sake.
 - **A build of FFmpeg comes along** on Linux, built under the LGPL and so without x264.
+
+### M12: Hyprland (2026-12-31)
+
+The same host, viewer and tray on Hyprland 0.57 and later. `peet-wayland` picks the backend by what
+the compositor offers.
+
+**Decisions**
+
+- **Protocols other compositors have too, where there are any**: `ext_image_copy_capture_v1` for
+  pictures, `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1` for input. Only the window list,
+  focus, sizes and the lock state come from Hyprland's own socket. Sway or niri would need those
+  from somewhere, and no more.
+- **0.57 is the oldest version, and the host checks.** The capture protocol came in 0.54, but that
+  version may still write into a picture it has declared finished; up to 0.56 a rotated display comes
+  out unrotated, and capturing a window that changes displays can crash the compositor. From 0.57
+  the socket takes commands as Lua.
+- **No PipeWire.** The compositor writes into our shared memory. A capture has a connection of its
+  own (`peet-wayland/src/copy.rs`), so nothing else waits for it.
+- **Two virtual keyboards.** One has the computer's layout and sends keys, one has made-up keymaps
+  and types text.
+
+**Hyprland's habits worth knowing**
+
+- **The capture protocol's pointer sessions are not to be used.** They would hand out the pointer's
+  image apart from the picture, but it is always empty (`CCursorshareSession::render` wants a cursor
+  that is both a theme's and a program's, and there is none). Worse, `sendCursorEvents` follows a
+  pointer to the captured window after that window has closed, and the whole desktop crashes. Seen
+  in 0.57.2; 0.54 has the same code. So the pointer is painted into the picture and viewers get a
+  blank shape, which costs the pointer the latency of the video.
+- A virtual keyboard has to send its modifiers itself. A new one gets the configured layout, and
+  becomes the current one, which is how the host learns that layout.
+- Programs hear of a virtual keyboard's keymap when it first sends something. For X11 ones that is
+  too late, so an empty modifiers request goes first. Xwayland also ignored a keymap with only the
+  keys for the text; a complete one with those keys replaced works.
+- Every program gets the keymap in use, focused or not. One made of the characters to type would
+  tell them all which ones a password has, so ASCII is always in it, and others are added.
+- Changing the current keyboard does not send programs the new one's modifiers. The host sends them
+  before a key that follows text or a pause, or the layout group and Caps Lock would be wrong.
+- A window that changes between a picture and the request for the next one is not copied until
+  something changes again. Displays are. So the host asks for a window once more after 0.7 s.
+- It copies single windows while the screen is locked. The host does not pass them on.
+- There are no minimised windows. Windows on another workspace can be captured, but as a
+  still: they are not drawn there. Those behind another one of their group count as minimised.
+
+**Tested** on 0.57.2: a laptop with an Intel GPU (1920x1200 at 133 %) for capture, encoding and the
+viewer; and in a nested session, with programs on Wayland and X11, for input, text, shortcuts, a
+second display that is rotated and scaled, the clipboard, waking displays and the lock screen.
 
 ## Known hard parts
 

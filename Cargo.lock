@@ -5528,6 +5528,7 @@ dependencies = [
  "ksni",
  "peet-control",
  "peet-update",
+ "peet-wayland",
  "peet-winres",
  "tokio",
  "windows 0.62.2",
@@ -5593,13 +5594,18 @@ version = "0.5.0"
 dependencies = [
  "peet-proto",
  "rustix 1.1.6",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols 0.32.13",
+ "wayland-protocols-misc",
  "wayland-protocols-plasma 0.3.12",
+ "wayland-protocols-wlr",
  "wayland-scanner",
+ "xkbcommon",
 ]
 
 [[package]]
@@ -8797,6 +8803,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wayland-protocols-misc"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols 0.32.13",
+ "wayland-scanner",
+]
+
+[[package]]
 name = "wayland-protocols-plasma"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8814,6 +8833,19 @@ name = "wayland-protocols-plasma"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b6d8cf1eb2c1c31ed1f5643c88a6e53538129d4af80030c8cabd1f9fa884d91"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols 0.32.13",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-wlr"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb04e52f7836d7c7976c78ca0250d61e33873c34156a2a1fc9474828ec268234"
 dependencies = [
  "bitflags 2.13.2",
  "wayland-backend",

@@ -1,4 +1,4 @@
-//! The capture-and-encode loop on Linux: KWin's screencast through PipeWire into FFmpeg.
+//! The capture-and-encode loop on Linux: what the compositor delivers into FFmpeg.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};

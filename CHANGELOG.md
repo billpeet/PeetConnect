@@ -27,6 +27,9 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
   - The viewer decodes with CUDA, VA-API or the CPU.
   - The tray has the Windows menu; left click opens the viewer. Requests to be let in are
     notifications with Accept, Always allow and Deny.
+- Hyprland, 0.57 or later, as well as Plasma: the host shares monitors and single windows, takes
+  mouse, keyboard and text input, follows its lock screen and wakes its displays. The pointer is part
+  of the video there, because Hyprland does not hand out its image.
 
 ### Fixed
 
