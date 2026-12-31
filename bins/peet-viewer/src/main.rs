@@ -170,6 +170,8 @@ mod present;
 #[cfg(any(windows, target_os = "linux"))]
 mod remote;
 #[cfg(any(windows, target_os = "linux"))]
+mod size_sync;
+#[cfg(any(windows, target_os = "linux"))]
 mod thumbs;
 #[cfg(any(windows, target_os = "linux"))]
 mod ui;
@@ -213,6 +215,7 @@ mod app {
     use crate::pipeline::{self, Output};
     use crate::present::{Edges, NativeWindow, Placement, SharedVideoArea};
     use crate::remote::{self, RemoteShared};
+    use crate::size_sync::{SizeSync, Step};
     use crate::updates::{self, Updates};
     use crate::{thumbs, ui, Cli, UiFrame};
     #[cfg(windows)]
@@ -273,10 +276,6 @@ mod app {
     const GRID_W: f32 = CARD_W * 4.0 + CARD_GAP * 3.0;
     /// Width of the preview in the details panel.
     const PANEL_THUMB_W: f32 = 324.0;
-    /// A viewer resize by the user is sent to the host once it has held this long.
-    const RESIZE_SETTLE: Duration = Duration::from_millis(400);
-    /// Video-area changes this soon after the viewer resized itself are its own doing.
-    const SELF_RESIZE_GRACE: Duration = Duration::from_millis(700);
     /// How long after the viewer's last pointer move a host cursor move still counts as an
     /// echo of it. A move later than that came from the host side (its own mouse, or an app
     /// warping the pointer), so the cursor is drawn where the host says until the viewer
@@ -1115,10 +1114,8 @@ mod app {
             }
         }
 
-        /// Keeps the viewer and a shown host window the same size, when enabled. The host's
-        /// window resizing (or being picked) resizes the viewer to show it 1:1; the user
-        /// resizing the viewer resizes the host window once the drag settles. Changes the
-        /// viewer makes itself are never sent back, so the two cannot chase each other.
+        /// Keeps the viewer and a shown host window the same size, when enabled (see
+        /// [`SizeSync`]).
         fn sync_window_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
             let status = self.shared.status();
             let Some(shown) = status
@@ -1126,7 +1123,7 @@ mod app {
                 .as_ref()
                 .filter(|w| status.connected && !status.window_closed && !w.minimized)
             else {
-                self.size_sync.fitted = None;
+                self.size_sync.pause();
                 return;
             };
             let p = self.area.placement();
@@ -1134,48 +1131,19 @@ mod app {
                 return;
             }
             let area = (p.width.cast_unsigned(), p.height.cast_unsigned());
-            let sync = &mut self.size_sync;
-            let now = Instant::now();
             if !self.config.match_window_size || window.is_fullscreen() || window.is_maximized() {
-                sync.last_area = area;
-                sync.pending = false;
-                sync.fitted = None;
+                self.size_sync.pause();
                 return;
-            }
-            if sync.fitted.is_none() {
-                // Newly shown window (or matching just switched on): the viewer's current
-                // size is where we start, not a resize to pass on.
-                sync.last_area = area;
-                sync.pending = false;
-            }
-            if area != sync.last_area {
-                sync.last_area = area;
-                if sync.self_resize_until.is_none_or(|t| now >= t) {
-                    sync.changed_at = Some(now);
-                    sync.pending = true;
-                }
             }
             let remote = (shown.bounds.width, shown.bounds.height);
-            if sync.pending {
-                if sync
-                    .changed_at
-                    .is_some_and(|t| now.duration_since(t) >= RESIZE_SETTLE)
-                {
-                    sync.pending = false;
-                    sync.fitted = Some((shown.id, area));
-                    if !near(area, remote) {
-                        tracing::debug!(?area, ?remote, "resizing host window to the viewer");
-                        self.shared.resize_window(area.0, area.1);
-                    }
+            match self.size_sync.step(Instant::now(), area, shown.id, remote) {
+                Step::Nothing => return,
+                Step::ResizeHost((w, h)) => {
+                    tracing::debug!(?area, ?remote, "resizing host window to the viewer");
+                    self.shared.resize_window(w, h);
+                    return;
                 }
-                return;
-            }
-            if sync.fitted == Some((shown.id, remote)) {
-                return;
-            }
-            sync.fitted = Some((shown.id, remote));
-            if near(area, remote) {
-                return;
+                Step::ResizeViewer(_) => {}
             }
             // Fit the video area to the window at 1:1, within the local display.
             let scale = window.scale_factor();
@@ -1193,7 +1161,6 @@ mod app {
                 h = h.min(f32::from(d.height) * fix - 80.0);
             }
             tracing::debug!(?area, ?remote, w, h, "resizing viewer to the host window");
-            sync.self_resize_until = Some(now + SELF_RESIZE_GRACE);
             resize_viewer(window, cx, w.max(200.0), h.max(150.0));
         }
 
@@ -3555,20 +3522,6 @@ mod app {
         })
     }
 
-    /// State for keeping the viewer and a shown host window the same size.
-    #[derive(Debug, Default)]
-    struct SizeSync {
-        /// Video area (physical pixels) as last seen.
-        last_area: (u32, u32),
-        /// The user changed the video area and it has not been sent yet.
-        pending: bool,
-        changed_at: Option<Instant>,
-        /// Until then, video-area changes come from the viewer's own resize.
-        self_resize_until: Option<Instant>,
-        /// The window and remote size the two were last matched at.
-        fitted: Option<(peet_proto::WindowId, (u32, u32))>,
-    }
-
     /// How long the compositor gets to answer a change of size.
     const COMPOSITOR_ANSWERS: Duration = Duration::from_millis(100);
 
@@ -3606,11 +3559,6 @@ mod app {
             });
         })
         .detach();
-    }
-
-    /// Sizes within a couple of pixels count as equal (DPI rounding).
-    fn near(a: (u32, u32), b: (u32, u32)) -> bool {
-        a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2
     }
 
     /// `title` cut to at most `max` characters, with an ellipsis when cut.

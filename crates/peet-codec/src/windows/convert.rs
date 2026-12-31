@@ -83,21 +83,38 @@ impl GpuConverter {
         )
     }
 
-    /// NV12 in, BGRA8 out, optionally scaled. The display/readback path.
+    /// NV12 in, BGRA8 out, optionally scaled. The display/readback path. A source texture may
+    /// be larger than `in_size`; what is beyond it is left out.
     pub fn nv12_to_bgra(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         in_size: (u32, u32),
         out_size: (u32, u32),
     ) -> Result<Self, CodecError> {
-        Self::new(
+        let converter = Self::new(
             device,
             context,
             in_size,
             DXGI_FORMAT_NV12,
             out_size,
             DXGI_FORMAT_B8G8R8A8_UNORM,
-        )
+        )?;
+        let picture = RECT {
+            left: 0,
+            top: 0,
+            right: in_size.0.cast_signed(),
+            bottom: in_size.1.cast_signed(),
+        };
+        // SAFETY: the processor is live, and the rectangle outlives the call.
+        unsafe {
+            converter.video_context.VideoProcessorSetStreamSourceRect(
+                &converter.processor,
+                0,
+                true,
+                Some(&raw const picture),
+            );
+        }
+        Ok(converter)
     }
 
     /// BGRA8 in and out at different sizes. A pure scaler.
