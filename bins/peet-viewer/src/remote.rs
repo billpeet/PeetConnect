@@ -465,8 +465,14 @@ pub fn run(config: Config) -> Result<()> {
         peet_core::finish_closing().await;
         result
     });
-    drop(runtime);
+    // Not for ever: a cancelled connection may have left a name lookup behind.
+    runtime.shutdown_timeout(Duration::from_millis(500));
     let decoded = decode_thread.join();
+    if shared.quit.load(Ordering::Relaxed) {
+        // Whatever was under way when the user left is not news.
+        set_message(&shared, "disconnected".into());
+        return Ok(());
+    }
     // Without its decoder the session just ends; say why.
     result.and(decoded.unwrap_or_else(|_| Err(anyhow::anyhow!("the decoder crashed"))))
 }
@@ -534,11 +540,8 @@ async fn session_loop(
     }
 }
 
-async fn session(
-    config: &SessionConfig,
-    shared: &Arc<RemoteShared>,
-    frames: mpsc::Sender<VideoFrame>,
-) -> Result<SessionEnd> {
+/// Finds the host and connects to it.
+async fn connect(config: &SessionConfig, shared: &Arc<RemoteShared>) -> Result<peet_core::Session> {
     set_message(shared, format!("resolving {}", config.target));
     let target = peet_core::resolve(&config.target).await?;
     set_message(shared, format!("connecting to {target}"));
@@ -553,10 +556,30 @@ async fn session(
         }))),
         ..ConnectOptions::default()
     };
-    let result = peet_core::connect(&target, opts).await;
+    peet_core::connect(&target, opts)
+        .await
+        .with_context(|| format!("connecting to {target}"))
+}
+
+/// Returns once the UI asks to end the session.
+async fn quit(shared: &RemoteShared) {
+    while !shared.quit.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn session(
+    config: &SessionConfig,
+    shared: &Arc<RemoteShared>,
+    frames: mpsc::Sender<VideoFrame>,
+) -> Result<SessionEnd> {
+    // Connecting can take long, above all while someone at the host is asked.
+    let connected = tokio::select! {
+        connected = connect(config, shared) => connected,
+        () = quit(shared) => return Ok(SessionEnd::Quit),
+    };
     shared.status.lock().expect("status poisoned").waiting = None;
-    let session = result.with_context(|| format!("connecting to {target}"))?;
-    let (info, control, mut events, guard) = session.split();
+    let (info, control, mut events, guard) = connected?.split();
 
     let limits = (
         Some(u16::try_from(config.fps).unwrap_or(60)),
@@ -915,8 +938,6 @@ fn decode_loop(
             decoders.clear();
         }
         let size = (frame.width, frame.height);
-        // Compare against the size we created the decoder with, not the decoder's own
-        // report: it switches to the coded size (1088 rows for 1080p) after the first frame.
         if decoders.get(&frame_source).is_some_and(|d| d.size != size) {
             decoders.remove(&frame_source);
         }

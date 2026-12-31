@@ -56,6 +56,8 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
   when the picture's height is not a multiple of 16, as with 1080p. It also squashed the picture.
 - Resizing the viewer while it shows a single window no longer makes it jump back to its old size
   before the host's window follows, or stay there.
+- Cancelling a connection attempt, or a reconnect, returns to the home screen promptly. It used to
+  wait for the attempt to time out, and could then report that as an error.
 
 ## 0.5.0 - 2026-11-29
 
