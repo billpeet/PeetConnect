@@ -16,10 +16,16 @@ pub fn focus(id: u64) -> Result<(), String> {
 
 /// Resizes `id` to `width` x `height` pixels, title bar included, keeping its top-left corner.
 ///
-/// Wayland has no request for this, so KWin is asked to run a script that does it.
+/// Wayland has no request for this, so KWin is asked to run a script that does it. Hyprland has a
+/// command, but gives a tiled window only what its neighbours leave.
 pub fn resize(id: u64, width: u32, height: u32) -> Result<(), String> {
-    let window = Desktop::get()
-        .map_err(|e| e.to_string())?
+    let desktop = Desktop::get().map_err(|e| e.to_string())?;
+    if desktop.is_hyprland() {
+        return desktop
+            .resize_window(id, width.max(MIN_SIDE), height.max(MIN_SIDE))
+            .map_err(|e| e.to_string());
+    }
+    let window = desktop
         .window(id)
         .ok_or_else(|| format!("window {id:#x} not found"))?;
     if window.minimized {

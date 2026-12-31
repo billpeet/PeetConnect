@@ -9,7 +9,8 @@ license=('MIT')
 depends=('ffmpeg' 'fontconfig' 'freetype2' 'gcc-libs' 'glibc' 'libpipewire' 'libglvnd'
          'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland')
 makedepends=('cargo' 'pkgconf')
-optdepends=('kwin: share this computer (the host needs Plasma on Wayland)'
+optdepends=('kwin: share this computer, on Plasma (Wayland)'
+            'hyprland: share this computer, on Hyprland (0.54 or later)'
             'tailscale: reach computers by their tailnet names')
 options=('!lto')
 

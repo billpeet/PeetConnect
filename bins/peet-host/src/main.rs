@@ -5,7 +5,7 @@
 //! pipe (`peet-control`) that `peet-tray` watches.
 //!
 //! On Linux it runs inside the desktop session, by hand or as a systemd user service
-//! (`--install`), and needs KWin (Plasma) as the compositor.
+//! (`--install`), and needs KWin (Plasma) or Hyprland as the compositor.
 
 // Some settings only matter to the Windows service, and on platforms other than Windows and
 // Linux the binary is a stub.

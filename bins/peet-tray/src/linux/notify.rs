@@ -151,10 +151,11 @@ impl Notifier {
         Ok(reply.body().deserialize::<u32>()?)
     }
 
-    /// Puts `text` on the clipboard, through Plasma's clipboard manager: the tray has no
-    /// window to own it with.
+    /// Puts `text` on the clipboard: through Plasma's clipboard manager, or without one by
+    /// itself. The tray has no window, which an ordinary program would need for it.
     pub async fn copy(&self, text: &str) -> Result<()> {
-        self.bus
+        let klipper = self
+            .bus
             .call_method(
                 Some("org.kde.klipper"),
                 "/klipper",
@@ -162,9 +163,15 @@ impl Notifier {
                 "setClipboardContents",
                 &(text,),
             )
-            .await
-            .context("asking Plasma's clipboard")?;
-        Ok(())
+            .await;
+        if klipper.is_ok() {
+            return Ok(());
+        }
+        let text = text.to_string();
+        // It waits for the compositor.
+        tokio::task::spawn_blocking(move || peet_wayland::Desktop::get()?.set_clipboard_text(&text))
+            .await?
+            .context("setting the clipboard")
     }
 }
 

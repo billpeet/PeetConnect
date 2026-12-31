@@ -21,6 +21,7 @@ windows.workspace = true
 futures-util = { version = "0.3", default-features = false }
 ico = "0.6"
 ksni = "0.4"
+peet-wayland.workspace = true
 zbus = { version = "6", default-features = false, features = ["proxy", "tokio"] }
 
 [build-dependencies]

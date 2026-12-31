@@ -6,9 +6,9 @@ PeetConnect for Linux
 It updates itself. `peet update --channel canary` gets you every change as soon as it is
 built, `peet update --automatic off` asks before installing.
 
-The viewer runs on Wayland. Sharing this computer needs KDE Plasma 6 on Wayland and a graphics
-card that encodes H.264: NVIDIA with its own driver (530 or later), or AMD or Intel with a
-VA-API driver that has the H.264 encoder.
+The viewer runs on Wayland. Sharing this computer needs KDE Plasma 6 on Wayland or Hyprland (0.54
+or later), and a graphics card that encodes H.264: NVIDIA with its own driver (530 or later), or
+AMD or Intel with a VA-API driver that has the H.264 encoder.
 
 It needs glibc 2.36 or later and libva, PipeWire, Wayland, EGL, xkbcommon, xcb, fontconfig and
 freetype, which a desktop has.

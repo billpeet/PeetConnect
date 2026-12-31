@@ -1,4 +1,4 @@
-//! Injection through KWin's fake input protocol.
+//! Injection through KWin's fake input protocol, or Hyprland's virtual pointer and keyboard.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,10 @@ use crate::InputError;
 /// Wheel distance of one notch: in our protocol, and in the compositor's units.
 const PROTOCOL_NOTCH: f64 = 120.0;
 const WAYLAND_NOTCH: f64 = 15.0;
+
+/// How long applications get to follow a new keymap. X11 ones hear of it from Xwayland, and look
+/// it up after the first key has already arrived.
+const KEYMAP_SETTLES: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// Holds one virtual input device, and lets go of whatever is still pressed when dropped: a
 /// viewer that vanishes mid-drag must not leave the desktop with a button stuck down.
@@ -77,15 +81,24 @@ impl LinuxInjector {
                 if !device.has_keysym() {
                     return Err(InputError::NoText);
                 }
-                for keysym in text.chars().filter_map(keysym) {
+                let keysyms: Vec<u32> = text.chars().filter_map(keysym).collect();
+                for keysyms in keysyms.chunks(FakeInput::KEYSYMS_AT_ONCE) {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    device.keysym(keysym, true)?;
-                    device.keysym(keysym, false)?;
-                    // Characters outside the keyboard layout each switch the keymap; give
-                    // applications time to follow.
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    if device.prepare_keysyms(keysyms)? {
+                        std::thread::sleep(KEYMAP_SETTLES);
+                    }
+                    for keysym in keysyms {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        device.keysym(*keysym, true)?;
+                        device.keysym(*keysym, false)?;
+                        // On KWin characters outside the keyboard layout each switch the keymap;
+                        // give applications time to follow.
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
                 }
             }
         }
@@ -95,7 +108,7 @@ impl LinuxInjector {
 
 impl Drop for LinuxInjector {
     fn drop(&mut self) {
-        if let Some(device) = &self.device {
+        if let Some(device) = &mut self.device {
             for key in &self.keys {
                 let _ = device.key(*key, false);
             }

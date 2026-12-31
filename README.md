@@ -14,16 +14,16 @@ Fast, lightweight remote desktop built for Tailscale. Rust end to end, MIT licen
   when they cannot, still encrypted end to end. A new device pairs over Tailscale once, with the
   host's password, or by someone at the host clicking Accept.
 - **Low latency.** Hardware H.264 both ways over QUIC, with the video drawn by the compositor
-  rather than the UI: DXGI capture, Media Foundation and DirectComposition on Windows; PipeWire,
-  NVENC or VA-API and a Wayland subsurface on Linux. Several monitors at once, laid out as on the
-  host.
+  rather than the UI: DXGI capture, Media Foundation and DirectComposition on Windows; KWin or
+  Hyprland capture, NVENC or VA-API and a Wayland subsurface on Linux. Several monitors at once,
+  laid out as on the host.
 - **Agent-friendly.** A headless CLI and an MCP server let an LLM agent see and drive a machine
   without a window.
 - **Unattended.** Runs as a console app, as a Windows service that follows the active session, or
   as a systemd user service on Linux.
 
-Status: early development. Host, viewer and tray for Windows and for Linux with KDE Plasma on
-Wayland (see [Linux](#linux)). Clean-room, no AnyDesk or RustDesk code.
+Status: early development. Host, viewer and tray for Windows and for Linux with KDE Plasma or
+Hyprland on Wayland (see [Linux](#linux)). Clean-room, no AnyDesk or RustDesk code.
 See [docs/PLAN.md](docs/PLAN.md) for architecture, decisions and milestones.
 
 ## Install and update
@@ -57,15 +57,15 @@ cannot connect to ones on Canary until the next release. How it works:
 |---|---|
 | `crates/peet-proto` | Wire protocol types and framing. No platform code. |
 | `crates/peet-tailscale` | Client for the local tailscaled API: peer discovery and `whois` identity. |
-| `crates/peet-capture` | Screen capture: DXGI Desktop Duplication with GDI fallback (Windows), KWin screencasts through PipeWire (Linux). |
+| `crates/peet-capture` | Screen capture: DXGI Desktop Duplication with GDI fallback (Windows), KWin screencasts through PipeWire or Hyprland's image copy (Linux). |
 | `crates/peet-transport` | QUIC over two stacks: quinn on the tailnet, iroh off it (NAT traversal and relay). Device keys, TLS from them, the broker directory client, the SPAKE2 password exchange, tagged framed streams. |
 | `crates/peet-core` | Client core: choosing a path (Tailscale or broker), connect, handshake and pairing, control, video events, screenshots; `client.toml` and the known hosts. Shared by viewer, CLI and MCP. |
 | `crates/peet-broker-api` | The broker's directory API: wire types, nine-digit host IDs, request signing. |
 | `crates/peet-update` | Updates: channels, the signed manifest, downloads, installing, and going back when a version does not work. |
 | `crates/peet-codec` | H.264 encode (Media Foundation hardware/software; openh264 behind an off-by-default feature for benchmarks) and decode (Media Foundation + DXVA), GPU colour conversion. On Linux both through FFmpeg: NVENC, VA-API or x264, and CUDA, VA-API or the CPU. |
 | `crates/peet-control` | Local control API of a running host: JSON lines over the `\\.\pipe\peetconnect-host` named pipe, or `$XDG_RUNTIME_DIR/peetconnect/host.sock` on Linux (status, sessions, notices; disconnect, pause, shutdown). |
-| `crates/peet-input` | Synthesises mouse and keyboard input with `SendInput`, or KWin's fake input on Linux; layout-independent key table. |
-| `crates/peet-wayland` | The Linux host's connection to KWin: outputs, windows, screencasts, input, clipboard. |
+| `crates/peet-input` | Synthesises mouse and keyboard input with `SendInput`, or KWin's fake input or Hyprland's virtual devices on Linux; layout-independent key table. |
+| `crates/peet-wayland` | The Linux host's connection to KWin or Hyprland: outputs, windows, screen capture, input, clipboard. |
 | `bins/peet` | Command line, and the `mcp` subcommand: an MCP server exposing hosts as agent tools. |
 | `bins/peet-bench` | Capture and encode benchmarks. |
 | `bins/peet-broker` | The broker: iroh relay plus directory, one Linux process in a Docker image. See [its README](bins/peet-broker/README.md). |
@@ -255,10 +255,11 @@ machine to exercise. The interactive host (`--console`, the default) is the test
 
 ### Linux
 
-The host, viewer and tray run on KDE Plasma 6 under Wayland. The host uses KWin's own protocols,
-because they let it share the screen with nobody there to click a consent prompt; on another
-desktop it says so and stops. The viewer needs any Wayland compositor with `wp_viewporter`, though it
-has only been tried on KWin. The command line (`peet`) runs anywhere.
+The host, viewer and tray run on KDE Plasma 6 under Wayland, and on Hyprland 0.54 or later. The host
+uses what these compositors offer programs directly, because that lets it share the screen with
+nobody there to click a consent prompt; on another desktop it says so and stops. The viewer needs any
+Wayland compositor with `wp_viewporter`, though it has only been tried on these two. The command line
+(`peet`) runs anywhere.
 
 The download from the releases needs glibc 2.36 or later (Debian 12, Ubuntu 24.04, Fedora 37) and
 the libraries a desktop has. It brings its own FFmpeg, which has no software encoder: to share the
@@ -292,6 +293,20 @@ It keeps serving while the screen is locked, so you can unlock it from the viewe
 the sign-in screen: after a restart someone has to sign in first (or turn on automatic sign-in).
 The settings are in `~/.config/PeetConnect/host.toml` and the log is
 `journalctl --user -u peetconnect-host`.
+
+On Hyprland:
+
+- The service starts with `graphical-session.target`, which Hyprland starts by itself from 0.57 and
+  through [uwsm](https://github.com/Vladimir-csp/uwsm) before. Without either, run
+  `systemctl --user start peetconnect-host` from your configuration when Hyprland starts.
+- If you turned on `ecosystem:enforce_permissions`, allow the host `screencopy` and `keyboard`,
+  or viewers see "permission denied" instead of the screen.
+- Displays stay on during a session if hypridle runs them (its `ignore_dbus_inhibit` must be off).
+- Viewers see the pointer as part of the video, a little later than elsewhere, because Hyprland does
+  not hand out its image.
+- Resizing a tiled window from the viewer changes the split it is in, and does nothing to a window
+  that has the workspace to itself.
+- The tray icon and the notifications need a bar and a notification daemon that show them.
 
 The tray has the same menu as on Windows, and a left click opens the viewer. A device asking to be
 let in appears as a notification with Accept, Always allow and Deny, and in the tray's menu. If the

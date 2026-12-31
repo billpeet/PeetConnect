@@ -37,7 +37,7 @@ pub fn capture(
     encode(bgra, width, height, codec, max_width)
 }
 
-/// A still of one window. Fails for a minimised window, which KWin does not render.
+/// A still of one window. Fails for a minimised window, which the compositor does not render.
 #[cfg(target_os = "linux")]
 pub fn capture_window(
     id: u64,
@@ -60,7 +60,7 @@ pub fn capture_window(
 /// The first picture of `target`, as tightly packed rows. `None` if none comes.
 #[cfg(target_os = "linux")]
 fn still(target: peet_capture::linux::Target<'_>) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
-    let mut capture = peet_capture::linux::Capturer::new(target, 60).map_err(|e| e.to_string())?;
+    let mut capture = peet_capture::linux::Capturer::still(target).map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
         match capture.acquire(Duration::from_millis(200)) {
