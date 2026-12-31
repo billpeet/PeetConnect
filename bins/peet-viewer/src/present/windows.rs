@@ -244,19 +244,19 @@ impl Presenter {
 
     /// Converts one source's frame into its tile and presents the composite of every visible
     /// source's latest tile. Blocks until the swap chain has room, which with a latency of
-    /// one means roughly one vsync.
+    /// one means roughly one vsync. Returns whether it did: there may be no video area yet.
     pub fn present(
         &mut self,
         source: SourceId,
         frame: &DecodedFrame,
         visible: &[View],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.sync_placement()? {
-            return Ok(());
+            return Ok(false);
         }
         self.sync_layout(visible);
         let Some(&rect) = self.rects.get(&source) else {
-            return Ok(());
+            return Ok(false);
         };
         let in_size = (frame.width, frame.height);
         if self
@@ -342,6 +342,6 @@ impl Presenter {
             }
             hr.ok()?;
         }
-        Ok(())
+        Ok(true)
     }
 }

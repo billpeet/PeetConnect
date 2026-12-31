@@ -3749,7 +3749,8 @@ mod app {
             };
 
             // In composition modes the video area must stay unpainted so the visual
-            // underneath shows through; only the status bar gets a background.
+            // underneath shows through; only the status bar gets a background, and the video
+            // area of a session until its first picture (below).
             let root = if self.mode.uses_composition() {
                 root
             } else {
@@ -3822,6 +3823,9 @@ mod app {
             root.child({
                 let mut area = div().flex_1().min_h_0().relative();
                 if in_session {
+                    if !self.shared.has_picture.load(Ordering::Relaxed) {
+                        area = area.bg(rgb(0x000000));
+                    }
                     area = area
                         .on_mouse_move(cx.listener(Self::on_mouse_move))
                         .on_scroll_wheel(cx.listener(Self::on_scroll));

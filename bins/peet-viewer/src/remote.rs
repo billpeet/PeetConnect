@@ -150,6 +150,9 @@ pub struct RemoteShared {
     pub control: Mutex<Option<Control>>,
     /// Where each visible monitor is drawn, published by the presenter.
     pub tiles: SharedTiles,
+    /// Set once a picture is on the video surface. Until then the UI covers the video area,
+    /// which would otherwise show whatever is behind the window.
+    pub has_picture: AtomicBool,
     /// Set by the UI to end the session for good (no reconnect).
     pub quit: AtomicBool,
     /// Bumped per connection so the decoder starts clean after a reconnect.
@@ -959,7 +962,9 @@ fn decode_loop(
         };
         decode_time += t0.elapsed();
         for picture in &pictures {
-            presenter.present(frame_source, picture, &visible)?;
+            if presenter.present(frame_source, picture, &visible)? {
+                shared.has_picture.store(true, Ordering::Relaxed);
+            }
             frames_in_period += 1;
             longest_gap = longest_gap.max(last_picture.elapsed());
             last_picture = Instant::now();

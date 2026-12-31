@@ -405,18 +405,20 @@ impl Presenter {
         Ok(())
     }
 
-    /// Takes one source's new picture and draws every visible source's latest.
+    /// Takes one source's new picture and draws every visible source's latest. Returns whether
+    /// it did: there may be no video area yet.
     pub fn present(
         &mut self,
         source: SourceId,
         frame: &DecodedFrame,
         visible: &[View],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.sync(visible).is_none() || !self.rects.contains_key(&source) {
-            return Ok(());
+            return Ok(false);
         }
         self.upload(source, frame);
-        self.draw()
+        self.draw()?;
+        Ok(true)
     }
 
     fn upload(&mut self, source: SourceId, frame: &DecodedFrame) {
