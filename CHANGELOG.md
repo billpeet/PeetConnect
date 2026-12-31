@@ -54,6 +54,8 @@ User-visible changes per release. Add notes under "Unreleased" as you go;
 - If the viewer's decoder fails, the session ends and says why, even if the host's screen is still.
 - On Windows, the viewer no longer shows a line of padding, often green, at the bottom of the video
   when the picture's height is not a multiple of 16, as with 1080p. It also squashed the picture.
+- Resizing the viewer while it shows a single window no longer makes it jump back to its old size
+  before the host's window follows, or stay there.
 
 ## 0.5.0 - 2026-11-29
 
